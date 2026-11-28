@@ -92,7 +92,8 @@ export async function postSlackMessage({ channel, text, blocks, threadTs }) {
       // Never log the token; `data.error` is a stable code like "channel_not_found".
       return { ok: false, providerId: null, error: data.error || `HTTP ${res.status}` };
     }
-    return { ok: true, providerId: data.ts || null };
+    // channelId: Slack's resolved channel ID (thread replies arrive keyed by ID, not name).
+    return { ok: true, providerId: data.ts || null, channelId: data.channel || null };
   } catch (e) {
     return { ok: false, providerId: null, error: e.message };
   }
