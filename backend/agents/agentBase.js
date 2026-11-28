@@ -308,6 +308,9 @@ Return ONLY the JSON array, no other text.`;
       skipKnowledge  = false,
     } = options;
 
+    // Any LLM work counts as activity (briefings, sweeps, inline dispatch).
+    import('../skills/agentActivity.js').then(({ touchAgent }) => touchAgent(this.id)).catch(() => {});
+
     // Build context layers in parallel
     const [episodicContext, knowledgeContext] = await Promise.all([
       skipMemory    ? Promise.resolve('') : this.recallEpisodic(8, memoryTags),
@@ -400,8 +403,10 @@ Return ONLY the JSON array, no other text.`;
   // ---
 
   /**
-   * Delegate a sub-task to another agent via Nexus (writes to tasks table).
-   * The target agent picks it up on its next poll or API call.
+   * Delegate a sub-task to another agent. The row goes onto the agent job bus
+   * (tasks.runnable = true) and skills/jobRunner.js claims it, runs the target
+   * agent, retries with backoff and dead-letters on repeated failure.
+   * Pass input.action to pick the target agent's execute() branch.
    */
   async delegate({ toAgent, title, description, type = 'general', priority = 3, input = {}, parentTaskId = null }) {
     if (await isPaused()) {
@@ -409,25 +414,14 @@ Return ONLY the JSON array, no other text.`;
       return null;
     }
 
-    const db = getSupabase();
-    if (!db) return null;
+    const { enqueueAgentJob } = await import('../skills/jobRunner.js');
+    const id = await enqueueAgentJob({
+      agentId: toAgent, title, description, type, priority, input, parentTaskId, createdBy: this.id,
+    });
+    if (!id) { console.error(`[${this.displayName}] delegate error: could not enqueue "${title}" for ${toAgent}`); return null; }
 
-    const { data, error } = await db.from('tasks').insert({
-      title,
-      description,
-      agent_id:       toAgent,
-      created_by:     this.id,
-      parent_task_id: parentTaskId,
-      status:         'pending',
-      priority,
-      type,
-      input,
-    }).select().single();
-
-    if (error) { console.error(`[${this.displayName}] delegate error:`, error.message); return null; }
-
-    console.log(`[${this.displayName}] - Delegated task "${title}" to ${toAgent} (${data.id})`);
-    return data.id;
+    console.log(`[${this.displayName}] - Delegated task "${title}" to ${toAgent} (${id})`);
+    return id;
   }
 
   // ---
@@ -488,6 +482,8 @@ Return ONLY the JSON array, no other text.`;
       guardrailedSystem,
       { json: false, fallback: true },
     );
+
+    import('../skills/agentActivity.js').then(({ touchAgent }) => touchAgent(this.id)).catch(() => {});
 
     // Log the exchange as episodic memory (low importance - conversational)
     this.rememberEpisodic({

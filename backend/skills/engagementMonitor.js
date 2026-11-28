@@ -150,21 +150,24 @@ async function logRetuneTask(target, retune, isBlueprint = false) {
     ].filter(Boolean).join('\n'),
   }).catch(() => {});
 
-  const { supabaseWrite } = await import('../supabaseClient.js');
   const db = getSupabase();
   if (db && retune.delegateTo) {
-    await supabaseWrite(db.from('tasks').insert({
+    // Handoff onto the agent job bus — the runner executes it on the target agent.
+    const { enqueueAgentJob } = await import('./jobRunner.js');
+    const id = await enqueueAgentJob({
+      agentId:     retune.delegateTo,
       title:       `[${retune.delegateTo}] Retune: ${name}`,
       description: retune.adjustments.join('\n'),
-      agent_id:    retune.delegateTo,
-      created_by:  'nexus',
-      status:      'pending',
+      createdBy:   'nexus',
       priority:    3,
       type:        'engagement_retune',
-      input:       JSON.stringify({
-        blueprintId: isBlueprint ? target.id : undefined,
+      input:       {
+        blueprintId:  isBlueprint ? target.id : undefined,
         engagementId: isBlueprint ? undefined : target.id,
-      }),
-    }), 'engagement retune task');
+        instruction:  `Retune engagement "${name}" (health: ${retune.health}). Apply these adjustments and report the concrete next actions:\n${retune.adjustments.join('\n')}`,
+      },
+      db,
+    });
+    if (!id) console.warn(`[EngagementMonitor] retune handoff for ${name} was not enqueued`);
   }
 }

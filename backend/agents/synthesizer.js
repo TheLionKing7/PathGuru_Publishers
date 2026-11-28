@@ -705,6 +705,7 @@ Return ONLY a valid JSON array. If no substantive knowledge, return [].`;
    * @returns {string}            — synthesized knowledge brief
    */
   async answer(query, forAgent, domains = [], limit = 8) {
+    import('../skills/agentActivity.js').then(({ touchAgent }) => touchAgent(this.id)).catch(() => {});
     const data = await this._searchKnowledge(query, domains, limit);
     if (!data?.length) return 'No relevant knowledge found in the intelligence base.';
 
@@ -757,6 +758,7 @@ Synthesize a focused, expert-level knowledge brief that directly answers the que
   }
 
   async synthesize({ instruction, domains = [], outputFormat = 'brief' }) {
+    import('../skills/agentActivity.js').then(({ touchAgent }) => touchAgent(this.id)).catch(() => {});
     const knowledgeContext = await this.queryKnowledge(instruction, 8);
 
     const prompt = `${knowledgeContext}\n\n---\n\n## Synthesis instruction\n${instruction}

@@ -79,6 +79,7 @@ export class Pulse extends AgentBase {
    */
   async sweep() {
     const db = getSupabase();
+    import('../skills/agentActivity.js').then(({ touchAgent }) => touchAgent('pulse')).catch(() => {});
     if (!db) return { error: 'Supabase not configured' };
 
     const now = new Date();

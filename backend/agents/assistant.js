@@ -270,6 +270,7 @@ export class Assistant extends AgentBase {
    * Supports normal Q&A, progressive lead qualification, and structured intake.
    */
   async chat(input, historyArg = []) {
+    import('../skills/agentActivity.js').then(({ touchAgent }) => touchAgent('assistant')).catch(() => {});
     // Guard: if called with a plain string (team console via AgentBase.chat pattern),
     // delegate to the base class so the PathGuru console works without crashing.
     if (typeof input === 'string') {
@@ -752,8 +753,9 @@ If their answer reveals something significant (a constraint, an opportunity, a r
       title:       `New ${flow.trackName} intake — ${leadState.company || leadState.name || 'Lead'}`,
       description: `Completed intake questionnaire. Score ${score}/5. Ready for strategy session preparation.`,
       type:        'intake_review',
-      priority:    score >= 4 ? 1 : 3,
+      priority:    score >= 4 ? 1 : 3, // 1 = critical, claimed first by the job runner
       input:       {
+        action:    'intake_review', // selects the specialist's _onIntakeReceived()
         leadId:    leadRecord?.id,
         leadState,
         intake:    intakeData,
