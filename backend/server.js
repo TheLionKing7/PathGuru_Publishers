@@ -3534,6 +3534,15 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // GET /api/cron/process-orchestration — due campaign steps → agent delegation
+  if (req.method === 'GET' && path === '/api/cron/process-orchestration') {
+    if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
+    try {
+      json(res, await AGENTS.nexus.processOrchestrationCampaigns());
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
   // GET /api/cron/commission-retry — retry content commissions whose draft failed
   if (req.method === 'GET' && path === '/api/cron/commission-retry') {
     if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
@@ -3555,15 +3564,6 @@ const server = createServer(async (req, res) => {
       } catch (e) { err(res, e.message, 500); }
       return;
     }
-  }
-
-  // GET /api/cron/process-orchestration — due campaign steps → agent delegation
-  if (req.method === 'GET' && path === '/api/cron/process-orchestration') {
-    if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
-    try {
-      json(res, await AGENTS.nexus.processOrchestrationCampaigns());
-    } catch (e) { err(res, e.message, 500); }
-    return;
   }
 
   // GET /api/agents/nexus/campaigns — list orchestration campaigns + steps
