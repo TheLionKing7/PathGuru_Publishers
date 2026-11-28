@@ -3534,6 +3534,24 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // GET /api/cron/process-orchestration — due campaign steps → agent delegation
+  if (req.method === 'GET' && path === '/api/cron/process-orchestration') {
+    if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
+    try {
+      json(res, await AGENTS.nexus.processOrchestrationCampaigns());
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // GET /api/agents/nexus/campaigns — list orchestration campaigns + steps
+  if (req.method === 'GET' && path === '/api/agents/nexus/campaigns') {
+    try {
+      const limit = parseInt(url.searchParams.get('limit') || '10', 10);
+      json(res, await AGENTS.nexus.listCampaigns({ limit }));
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
   // GET /api/cron/content-suggestions — Nexus proposes a commission from search intent
   // (cadence-limited; Tosin still approves the angle in Slack before anything runs)
   if (req.method === 'GET' && path === '/api/cron/content-suggestions') {
@@ -3550,24 +3568,6 @@ const server = createServer(async (req, res) => {
     try {
       const { proposeContentFromSearchIntent } = await import('./skills/nexusContentSignals.js');
       json(res, await proposeContentFromSearchIntent({ force: true }));
-    } catch (e) { err(res, e.message, 500); }
-    return;
-  }
-
-  // GET /api/cron/process-orchestration — due campaign steps → agent delegation
-  if (req.method === 'GET' && path === '/api/cron/process-orchestration') {
-    if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
-    try {
-      json(res, await AGENTS.nexus.processOrchestrationCampaigns());
-    } catch (e) { err(res, e.message, 500); }
-    return;
-  }
-
-  // GET /api/agents/nexus/campaigns — list orchestration campaigns + steps
-  if (req.method === 'GET' && path === '/api/agents/nexus/campaigns') {
-    try {
-      const limit = parseInt(url.searchParams.get('limit') || '10', 10);
-      json(res, await AGENTS.nexus.listCampaigns({ limit }));
     } catch (e) { err(res, e.message, 500); }
     return;
   }
@@ -4970,16 +4970,6 @@ async function startup() {
       await AGENTS.nexus.processOrchestrationCampaigns();
     } catch (e) { console.warn('[Nexus Campaign] step processor error:', e.message); }
   }, 15 * 60 * 1000);
-  // Nexus content suggestions from search intent — checked hourly, acts at most
-  // once per BLOG_CADENCE_DAYS (and never while a suggestion awaits Tosin).
-  setInterval(async () => {
-    if (new Date().getUTCHours() !== 9) return; // 09:00 UTC = 10:00 WAT, after the morning briefing
-    try {
-      const { proposeContentFromSearchIntent } = await import('./skills/nexusContentSignals.js');
-      const r = await proposeContentFromSearchIntent();
-      if (!r.skipped) console.log('[NexusSignals]', JSON.stringify({ ok: r.ok, commissionId: r.commissionId, query: r.query, error: r.error }));
-    } catch (e) { console.warn('[NexusSignals] error:', e.message); }
-  }, 60 * 60 * 1000);
   // Task hygiene — cancel stale work, dedupe research, reconcile ghost completions
   setInterval(async () => {
     try {
@@ -4990,6 +4980,16 @@ async function startup() {
   import('./skills/taskHygiene.js').then((m) => m.runTaskHygiene()).catch((e) => {
     console.warn('[TaskHygiene] startup pass failed:', e.message);
   });
+  // Nexus content suggestions from search intent — checked hourly, acts at most
+  // once per BLOG_CADENCE_DAYS (and never while a suggestion awaits Tosin).
+  setInterval(async () => {
+    if (new Date().getUTCHours() !== 9) return; // 09:00 UTC = 10:00 WAT, after the morning briefing
+    try {
+      const { proposeContentFromSearchIntent } = await import('./skills/nexusContentSignals.js');
+      const r = await proposeContentFromSearchIntent();
+      if (!r.skipped) console.log('[NexusSignals]', JSON.stringify({ ok: r.ok, commissionId: r.commissionId, query: r.query, error: r.error }));
+    } catch (e) { console.warn('[NexusSignals] error:', e.message); }
+  }, 60 * 60 * 1000);
   // NOTE: checkEscalationTriggers() is NOT called on startup — it runs inside
   // generateDailyBriefing() at 7am only. Calling it on every restart caused
   // a Chrome notification flood on every Render deploy/spin-up.
