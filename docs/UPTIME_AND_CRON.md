@@ -19,7 +19,10 @@ Dashboard → PathGuru service → Environment → add variable **`CRON_SECRET`*
 
 Generate one: `openssl rand -hex 32` or any password manager.
 
-When set, all `/api/cron/*` routes and CEO POST briefing routes require this secret.
+All `/api/cron/*` routes (except `/api/cron/ping`) and the CEO POST briefing routes require this secret.
+**If it is not set they fail closed (HTTP 503) — they are never open.** Set the same value as a secret on the
+`pathguru-webhook` Cloudflare Worker (`wrangler secret put CRON_SECRET`), which sends it as `Authorization: Bearer`
+for the 06:00 digest and 04:00 purge. For local dev only, `CRON_ALLOW_UNAUTHENTICATED=1` opens them (ignored when `NODE_ENV=production`).
 
 ---
 
