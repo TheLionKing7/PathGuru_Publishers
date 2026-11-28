@@ -3,26 +3,53 @@
  * Book/KDP pipeline lives in TheScribe (aiPipeline.js).
  */
 
-/* Firm default: DeepSeek primary, then the fallback chain in order.
-   Gemini was previously excluded — it sat in the registry, fully implemented,
-   but was absent from the chain AND `AI_PROVIDER=gemini` was silently rewritten
-   back to deepseek, so it could not be selected by any means. That exclusion is
-   now lifted at the owner's instruction. No reason for the original decision was
-   recorded; if it was cost or quota, this is where to reverse it.
+/* Firm default: Grok (xAI) primary, then the fallback chain in order.
 
-   Chain order: the three OpenAI-compatible providers first, then Gemini (a
-   different API shape with native JSON via responseMimeType), then Claude and
-   Perplexity, which are the metered ones. A provider absent from the
-   environment is skipped, so the chain degrades rather than breaks. */
-const DEFAULT_PROVIDER_NAME = 'deepseek';
-const PROVIDER_FALLBACK_CHAIN = ['deepseek', 'groq', 'cerebras', 'gemini', 'claude', 'perplexity'];
+   History: DeepSeek was primary until its account ran out of credit (HTTP 402)
+   and Groq's free tier started returning 429s. xAI Grok is now the default.
+   Set AI_PROVIDER to any name below (grok | deepseek | groq | cerebras | gemini |
+   claude | perplexity) to pin a different primary; "xai" is accepted as an alias
+   of "grok".
+
+   Chain order: Grok first, then the free-tier OpenAI-compatible providers
+   (groq, cerebras), Gemini (different API shape, native JSON), then DeepSeek,
+   and finally the metered Claude and Perplexity. A provider with no API key in
+   the environment is skipped, so the chain degrades rather than breaks.
+
+   Failure handling (see callAiProvider):
+   - 429 → retry the SAME provider with exponential backoff (honours
+     Retry-After), then move down the chain and rest the provider briefly.
+   - 402 (out of credit) → never retried; the provider is skipped for
+     AI_CREDIT_COOLDOWN_MS (default 30 min) so we don't burn a request on a
+     dead account every call.
+   - any other error → move down the chain.
+   Every call logs which provider served it. */
+const DEFAULT_PROVIDER_NAME = 'grok';
+const PROVIDER_FALLBACK_CHAIN = ['grok', 'groq', 'cerebras', 'gemini', 'deepseek', 'claude', 'perplexity'];
+const PROVIDER_ALIASES = { xai: 'grok' };
+
+function _normalizeProviderName(name) {
+  const n = String(name || '').trim().toLowerCase();
+  return PROVIDER_ALIASES[n] || n;
+}
 
 function _effectiveProviderName() {
-  return (process.env.AI_PROVIDER || DEFAULT_PROVIDER_NAME).toLowerCase();
+  return _normalizeProviderName(process.env.AI_PROVIDER || DEFAULT_PROVIDER_NAME);
 }
 
 function _buildProviderRegistry() {
   return {
+    /* xAI Grok — OpenAI-compatible chat completions at https://api.x.ai/v1.
+       grok-4.7 is xAI's current flagship general model (docs.x.ai/developers/models,
+       checked Nov 2026). Do not hard-code: set XAI_MODEL to move to another id
+       (e.g. grok-4.3 for cheaper, or the "grok-4.7-latest" alias). GET
+       https://api.x.ai/v1/models lists what a given key can use. */
+    grok: process.env.XAI_API_KEY ? {
+      name:    'grok',
+      apiKey:  process.env.XAI_API_KEY.trim(),
+      baseUrl: process.env.XAI_BASE_URL || 'https://api.x.ai/v1',
+      model:   (process.env.XAI_MODEL || 'grok-4.7').trim(),
+    } : null,
     deepseek: process.env.DEEPSEEK_API_KEY ? {
       name:    'deepseek',
       apiKey:  process.env.DEEPSEEK_API_KEY,
@@ -72,16 +99,61 @@ function _buildProviderRegistry() {
 
 function _resolveProviderByName(name) {
   const providers = _buildProviderRegistry();
-  return providers[name?.toLowerCase()] || null;
+  return providers[_normalizeProviderName(name)] || null;
+}
+
+/* ── Provider cooldowns ─────────────────────────────────────────────────────
+   Module-level, in-memory (resets on restart, which is fine: a restart is also
+   the moment a top-up is likely to have happened). */
+const _cooldowns = new Map(); // name -> { until, reason }
+
+function _envMs(name, dflt) {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v >= 0 ? v : dflt;
+}
+
+function _cooldownUntil(name) {
+  const c = _cooldowns.get(name);
+  if (!c) return 0;
+  if (c.until <= Date.now()) { _cooldowns.delete(name); return 0; }
+  return c.until;
+}
+
+function _isCoolingDown(name) { return _cooldownUntil(name) > 0; }
+
+function _startCooldown(name, ms, reason) {
+  if (!(ms > 0)) return;
+  _cooldowns.set(name, { until: Date.now() + ms, reason });
+  console.warn(`[AI] ${name} resting for ${Math.round(ms / 1000)}s — ${reason}`);
+}
+
+/** True while a provider is resting after a 402/429. */
+export function isProviderResting(name) { return _isCoolingDown(_normalizeProviderName(name)); }
+
+/** Current cooldowns, for diagnostics: [{ name, secondsLeft, reason }] */
+export function getProviderCooldowns() {
+  return [..._cooldowns.keys()]
+    .filter(_isCoolingDown)
+    .map(name => ({ name, secondsLeft: Math.ceil((_cooldowns.get(name).until - Date.now()) / 1000), reason: _cooldowns.get(name).reason }));
+}
+
+/** Test hook. */
+export function _resetProviderState() { _cooldowns.clear(); }
+
+/** Ordered, de-duplicated provider names to try: explicit AI_PROVIDER first, then the chain. */
+function _chainNames(firstName) {
+  const names = [];
+  for (const n of [firstName, _effectiveProviderName(), ...PROVIDER_FALLBACK_CHAIN]) {
+    const nn = _normalizeProviderName(n);
+    if (nn && !names.includes(nn)) names.push(nn);
+  }
+  return names;
 }
 
 function _resolveFallbackProvider(excludeName) {
-  const explicit = _effectiveProviderName();
-  const chain = explicit && explicit !== excludeName
-    ? [explicit, ...PROVIDER_FALLBACK_CHAIN]
-    : PROVIDER_FALLBACK_CHAIN;
-  for (const name of chain) {
+  for (const name of _chainNames()) {
     if (name === excludeName) continue;
+    if (_isCoolingDown(name)) continue;
     const p = _resolveProviderByName(name);
     if (p) return p;
   }
@@ -89,8 +161,17 @@ function _resolveFallbackProvider(excludeName) {
 }
 
 export function resolveProvider(overrideName) {
-  const requested = (overrideName || _effectiveProviderName()).toLowerCase();
+  const requested = _normalizeProviderName(overrideName || _effectiveProviderName());
   const direct = _resolveProviderByName(requested);
+  if (direct && !_isCoolingDown(direct.name)) return direct;
+  /* Requested provider absent or resting (e.g. out of credit): next healthy one. */
+  for (const name of _chainNames(requested)) {
+    if (name === requested) continue;
+    if (_isCoolingDown(name)) continue;
+    const p = _resolveProviderByName(name);
+    if (p) return p;
+  }
+  /* Everything is resting: better to try the requested one than to return nothing. */
   if (direct) return direct;
   for (const name of PROVIDER_FALLBACK_CHAIN) {
     const p = _resolveProviderByName(name);
@@ -107,19 +188,111 @@ export function resolveEditorialProvider() {
   return resolveProvider();
 }
 
-export async function callAiProvider(provider, prompt, systemHint, options = {}) {
-  const { json = true, fallback = options.fallback !== false } = options;
-  try {
-    if (provider.name === 'gemini') return await callGemini(prompt, provider.model, systemHint, json);
-    if (provider.name === 'claude') return await callClaude(provider, prompt, systemHint);
-    return await callOpenAiCompatible(provider, prompt, systemHint, json);
-  } catch (err) {
-    if (!fallback) throw err;
-    const fallbackProvider = _resolveFallbackProvider(provider.name);
-    if (!fallbackProvider) throw err;
-    console.warn(`[AI] ${provider.name} failed (${err.message.slice(0, 80)}), falling back to ${fallbackProvider.name}`);
-    return callAiProvider(fallbackProvider, prompt, systemHint, { ...options, fallback: false });
+/** Error carrying the HTTP status so callers can tell 402/429 from the rest. */
+export class AiProviderError extends Error {
+  constructor(message, { status = null, provider = null, retryAfterMs = null } = {}) {
+    super(message);
+    this.name = 'AiProviderError';
+    this.status = status;
+    this.provider = provider;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+function _parseRetryAfter(response) {
+  const raw = response?.headers?.get?.('retry-after');
+  if (!raw) return null;
+  const secs = Number(raw);
+  if (Number.isFinite(secs)) return Math.max(0, secs * 1000);
+  const date = Date.parse(raw);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : null;
+}
+
+async function _failFromResponse(label, provider, response) {
+  const errorText = await response.text();
+  return new AiProviderError(`${label} generation failed with ${response.status}: ${errorText.slice(0, 240)}`, {
+    status: response.status,
+    provider: provider.name,
+    retryAfterMs: _parseRetryAfter(response),
+  });
+}
+
+const _sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+async function _dispatch(provider, prompt, systemHint, json) {
+  if (provider.name === 'gemini') return callGemini(prompt, provider.model, systemHint, json);
+  if (provider.name === 'claude') return callClaude(provider, prompt, systemHint);
+  return callOpenAiCompatible(provider, prompt, systemHint, json);
+}
+
+/** One provider, with 429 backoff. 402 and other errors throw straight out. */
+async function _callWithBackoff(provider, prompt, systemHint, json, maxRetries) {
+  const baseMs = _envMs('AI_RETRY_BASE_MS', 2000);
+  const capMs  = _envMs('AI_RETRY_MAX_MS', 30000);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await _dispatch(provider, prompt, systemHint, json);
+    } catch (err) {
+      if (err.status !== 429 || attempt >= maxRetries) throw err;
+      const backoff = Math.min(capMs, baseMs * 2 ** attempt);
+      const wait = Math.min(capMs, Math.max(err.retryAfterMs ?? 0, backoff)) + Math.floor(Math.random() * Math.min(500, baseMs));
+      console.warn(`[AI] ${provider.name} rate-limited (429), retry ${attempt + 1}/${maxRetries} in ${Math.round(wait / 100) / 10}s`);
+      await _sleep(wait);
+    }
+  }
+}
+
+/**
+ * Call a provider and, unless options.fallback === false, walk the fallback chain
+ * until one answers. Options:
+ *   json        – ask for JSON (default true)
+ *   fallback    – walk the chain on failure (default true; health checks pass false)
+ *   retries     – 429 retries per provider (default AI_RATE_LIMIT_RETRIES or 2)
+ * With fallback:false the named provider is always tried (cooldowns are ignored),
+ * so health checks report the truth rather than a skip.
+ */
+export async function callAiProvider(provider, prompt, systemHint, options = {}) {
+  const { json = true } = options;
+  const fallback = options.fallback !== false;
+  const retries = options.retries ?? _envMs('AI_RATE_LIMIT_RETRIES', 2);
+
+  const attempts = [];
+  if (!fallback || !_isCoolingDown(provider.name)) attempts.push(provider);
+  else console.warn(`[AI] ${provider.name} is resting (${_cooldowns.get(provider.name).reason}) — skipping to fallback`);
+  if (fallback) {
+    for (const name of _chainNames()) {
+      if (attempts.some(p => p.name === name) || name === provider.name) continue;
+      if (_isCoolingDown(name)) continue;
+      const p = _resolveProviderByName(name);
+      if (p) attempts.push(p);
+    }
+  }
+  /* Everything resting and nothing else configured: try the requested one anyway. */
+  if (!attempts.length) attempts.push(provider);
+
+  let lastErr;
+  for (let i = 0; i < attempts.length; i++) {
+    const p = attempts[i];
+    const started = Date.now();
+    try {
+      const text = await _callWithBackoff(p, prompt, systemHint, json, retries);
+      const via = p.name === provider.name ? '' : ` (fallback for ${provider.name})`;
+      _cooldowns.delete(p.name); // it answered, so any earlier cooldown is over
+      console.log(`[AI] served by ${p.name} (${p.model}) in ${Date.now() - started}ms${via}`);
+      return text;
+    } catch (err) {
+      lastErr = err;
+      const status = err.status;
+      if (status === 402) {
+        _startCooldown(p.name, _envMs('AI_CREDIT_COOLDOWN_MS', 30 * 60 * 1000), 'out of credit (402) — top up the account');
+      } else if (status === 429) {
+        _startCooldown(p.name, _envMs('AI_RATE_LIMIT_COOLDOWN_MS', 60 * 1000), 'rate-limited (429) after retries');
+      }
+      const next = attempts[i + 1];
+      console.warn(`[AI] ${p.name} (${p.model}) failed${status ? ` [${status}]` : ''}: ${String(err.message).slice(0, 100)}${next ? ` — falling back to ${next.name}` : ' — no providers left'}`);
+    }
+  }
+  throw lastErr;
 }
 
 async function callGemini(prompt, model, systemHint, json = true) {
@@ -140,8 +313,7 @@ async function callGemini(prompt, model, systemHint, json = true) {
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Gemini generation failed with ${response.status}: ${errorText.slice(0, 240)}`);
+    throw await _failFromResponse('Gemini', { name: 'gemini' }, response);
   }
   const payload = await response.json();
   const text = payload.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join('').trim();
@@ -166,13 +338,18 @@ async function callClaude(provider, prompt, systemHint) {
     }),
   });
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Claude generation failed with ${response.status}: ${errorText.slice(0, 240)}`);
+    throw await _failFromResponse('Claude', { name: 'claude' }, response);
   }
   const payload = await response.json();
   const text = payload.content?.[0]?.text?.trim();
   if (!text) throw new Error('Claude returned an empty response.');
   return text;
+}
+
+function _grokReasoning(model = '') {
+  if (/non-reasoning/i.test(model)) return {}; // those ids reject reasoning_effort
+  const e = (process.env.XAI_REASONING_EFFORT || 'low').trim().toLowerCase();
+  return e && e !== 'default' ? { reasoning_effort: e } : {};
 }
 
 async function callOpenAiCompatible(provider, prompt, systemHint, json = true) {
@@ -206,11 +383,15 @@ async function callOpenAiCompatible(provider, prompt, systemHint, json = true) {
       temperature: json ? 0.78 : 0.82,
       max_tokens: json ? Number(process.env.AI_MAX_TOKENS || 32000) : 1024,
       ...(sendJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+      /* grok-4.7 reasons at "high" by default, which is slow and burns the small
+         max_tokens used for chat/health calls (reasoning tokens count against
+         it). Default to "low"; raise via XAI_REASONING_EFFORT (low|medium|high|xhigh)
+         or set it to "default" to leave it to xAI. */
+      ...(provider.name === 'grok' ? _grokReasoning(provider.model) : {}),
     }),
   });
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`${provider.name} generation failed with ${response.status}: ${errorText.slice(0, 240)}`);
+    throw await _failFromResponse(provider.name, provider, response);
   }
   const payload = await response.json();
   const text = payload.choices?.[0]?.message?.content?.trim();
@@ -238,7 +419,7 @@ const HEALTH_PROMPT = 'Reply with the single word: ok';
 
 export async function checkProviders() {
   const registry = _buildProviderRegistry();
-  const names = ['deepseek', 'groq', 'cerebras', 'gemini', 'claude', 'perplexity'];
+  const names = PROVIDER_FALLBACK_CHAIN;
   const results = [];
 
   for (const name of names) {
@@ -249,7 +430,7 @@ export async function checkProviders() {
     try {
       /* fallback:false is essential — with the chain enabled a broken provider
          would be silently answered by a working one and reported healthy. */
-      const text = await callAiProvider(provider, HEALTH_PROMPT, 'You are a health check.', { json: false, fallback: false });
+      const text = await callAiProvider(provider, HEALTH_PROMPT, 'You are a health check.', { json: false, fallback: false, retries: 0 });
       results.push({
         name, status: 'ok', model: provider.model,
         ms: Date.now() - started,

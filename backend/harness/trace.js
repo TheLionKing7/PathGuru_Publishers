@@ -43,6 +43,8 @@ export function hashContent(content) {
 // Prices per 1M tokens. Kept here rather than in aiProviders.js
 // so the harness has a single place to update when pricing changes.
 const PROVIDER_PRICING_USD_PER_1M = {
+  'grok-4.7':                       { input: 2.00,  output: 6.00 },
+  'grok-4.3':                       { input: 1.25,  output: 2.50 },
   'deepseek-chat':                  { input: 0.27,  output: 1.10 },
   'deepseek-reasoner':              { input: 0.55,  output: 2.19 },
   'llama-3.3-70b-versatile':       { input: 0.59,  output: 0.79 },

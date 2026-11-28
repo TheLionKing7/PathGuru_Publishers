@@ -30,10 +30,24 @@ services:
         sync: false
 
       # ── AI Provider ──────────────────────────────
+      # Grok (xAI) is primary. Fallback order, skipping any provider with no key:
+      #   grok -> groq -> cerebras -> gemini -> deepseek -> claude -> perplexity
+      # A 402 (out of credit) rests that provider for 30 min; 429s back off and retry.
       - key: AI_PROVIDER
-        value: deepseek          # gemini | claude | deepseek | cerebras | perplexity
+        value: grok              # grok | groq | cerebras | gemini | deepseek | claude | perplexity
       - key: AI_MAX_TOKENS
         value: "65536"
+
+      - key: XAI_API_KEY
+        sync: false
+      # grok-4.7 is xAI's current flagship (docs.x.ai/developers/models). Pinned
+      # names get retired — GET https://api.x.ai/v1/models lists what the key
+      # can use; change this value (no code change) if it ever 404s.
+      - key: XAI_MODEL
+        value: grok-4.7
+      # low | medium | high | xhigh | default (leave to xAI). Low keeps calls fast.
+      - key: XAI_REASONING_EFFORT
+        value: low
 
       # Gemini is now IN the fallback chain (position 4, after cerebras). It was
       # previously unreachable — absent from the chain, and AI_PROVIDER=gemini

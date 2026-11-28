@@ -134,10 +134,11 @@ Two instruments, two registers — `assessment_5d` (five-day) and `frictioniq_en
 Providers are tried in order until one succeeds. Chat calls never force JSON mode.
 
 ```
-Cerebras → Gemini → DeepSeek → Claude → Perplexity
+Grok (xAI) → Groq → Cerebras → Gemini → DeepSeek → Claude → Perplexity
 ```
 
-Set `AI_PROVIDER=` (blank) in `.env` to enable auto-selection. Set it to a provider name to pin that provider.
+A provider with no API key is skipped. `AI_PROVIDER` picks the primary (default `grok`; `xai` is an alias); the rest follow in the order above.
+A `429` is retried on the same provider with backoff, then the chain moves on. A `402` (out of credit) is never retried: that provider is skipped for 30 minutes (`AI_CREDIT_COOLDOWN_MS`). Every call logs `[AI] served by <provider> (<model>)`.
 
 ---
 
@@ -513,14 +514,17 @@ CLAUDE_API_KEY=...          # Best prose quality — primary for PDF/book genera
 CLAUDE_MODEL=claude-sonnet-4-6
 GEMINI_API_KEY=...
 GEMINI_MODEL=gemini-2.5-flash
+XAI_API_KEY=...             # PRIMARY — xAI Grok (https://api.x.ai/v1)
+XAI_MODEL=grok-4.7          # GET https://api.x.ai/v1/models lists what your key can use
+XAI_REASONING_EFFORT=low    # low | medium | high | xhigh | default
 DEEPSEEK_API_KEY=...
 CEREBRAS_API_KEY=...
 CEREBRAS_MODEL=...
 PERPLEXITY_API_KEY=...      # Research chain — real-time web-grounded answers
 PERPLEXITY_MODEL=sonar-pro
 
-# Active provider (blank = auto-select, Groq first)
-AI_PROVIDER=
+# Active provider (default grok)
+AI_PROVIDER=grok
 AI_MAX_TOKENS=65536
 
 # Research

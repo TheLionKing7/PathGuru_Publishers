@@ -17,7 +17,7 @@
 
 import { AgentBase }    from './agentBase.js';
 import { getSupabase }  from '../supabaseClient.js';
-import { callAiProvider, resolveProvider } from '../aiProviders.js';
+import { callAiProvider, resolveProvider, isProviderResting } from '../aiProviders.js';
 import { isR2Enabled, getJsonCache, encodeKey } from '../cloudflareR2.js';
 import { FIRM_IP_FRAMEWORKS, getOperatingFrameworks, getIntelligenceLibraryProducts } from '../skills/firmKnowledge.js';
 
@@ -274,7 +274,7 @@ When asked to synthesize across multiple sources, you identify convergent themes
 /** Build provider chain: AI_PROVIDER first, then sensible fallbacks (no Claude-first override). */
 function buildSynthesizerProviderChain() {
   const primary = resolveProvider();
-  const fallbackNames = ['deepseek', 'groq', 'cerebras', 'claude', 'perplexity'];
+  const fallbackNames = ['grok', 'groq', 'cerebras', 'gemini', 'deepseek', 'claude', 'perplexity'];
   const chain = [];
   const seen  = new Set();
 
@@ -301,11 +301,11 @@ export class Synthesizer extends AgentBase {
       domains:      ['business_development', 'automation', 'digital_media', 'general'],
       model:        process.env.SYNTHESIZER_MODEL
         || primary?.model
-        || process.env.DEEPSEEK_MODEL
-        || 'deepseek-chat',
+        || process.env.XAI_MODEL
+        || 'grok-4.7',
     });
 
-    // Honour AI_PROVIDER (e.g. deepseek) — do not hardcode groq/claude ahead of pinned provider.
+    // Honour AI_PROVIDER (e.g. grok) — do not hardcode groq/claude ahead of pinned provider.
     this._providerChain = providerChain;
 
     if (this._providerChain.length > 0) {
@@ -349,32 +349,16 @@ export class Synthesizer extends AgentBase {
       msg.includes('exceeded your current quota') ||
       msg.includes('insufficient_quota');
 
-    const isRateLimit = msg =>
-      msg.includes('429') ||
-      msg.includes('too_many_requests') ||
-      msg.includes('rate_limit') ||
-      (msg.includes('429') && !isQuotaError(msg));
 
-    for (let pi = 0; pi < chain.length; pi++) {
-      const provider = chain[pi];
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          return await callAiProvider(provider, prompt, systemHint, { json, fallback: false });
-        } catch (e) {
-          const msg = e.message || '';
-          if (isQuotaError(msg)) {
-            console.warn(`[Synthesizer] ${provider.name} quota exhausted, switching to next provider...`);
-            break;
-          } else if (isRateLimit(msg) && attempt < 2) {
-            const wait = (attempt + 1) * 8000; // 8s → 16s
-            console.warn(`[Synthesizer] ${provider.name} rate-limited, retrying in ${wait / 1000}s...`);
-            await new Promise(r => setTimeout(r, wait));
-          } else {
-            // Non-retriable error or max retries reached — try next provider
-            console.warn(`[Synthesizer] ${provider.name} failed (attempt ${attempt + 1}): ${msg.slice(0, 120)}`);
-            break;
-          }
-        }
+    /* 429 backoff and 402 cooldowns live in callAiProvider (aiProviders.js) —
+       one attempt per provider here, so waits don't multiply. */
+    const live = chain.filter(p => !isProviderResting(p.name));
+    for (const provider of (live.length ? live : chain)) {
+      try {
+        return await callAiProvider(provider, prompt, systemHint, { json, fallback: false });
+      } catch (e) {
+        const msg = e.message || '';
+        console.warn(`[Synthesizer] ${provider.name} ${isQuotaError(msg) || e.status === 402 ? 'quota/credit exhausted' : 'failed'}, trying next provider: ${msg.slice(0, 120)}`);
       }
     }
     throw new Error('[Synthesizer] All AI providers exhausted or failed.');
