@@ -2336,7 +2336,7 @@ No generic TOGAF/SAP language. Use DigiFusion framework names.`;
 
     const provider = resolveProvider();
     if (!provider) {
-      return 'Boss, no AI provider is configured on the server (check DEEPSEEK_API_KEY or GROQ_API_KEY in Render env). I can still answer approval/status questions — try "approval status".';
+      return 'Boss, no AI provider is configured on the server (check XAI_API_KEY, GROQ_API_KEY or DEEPSEEK_API_KEY in Render env). I can still answer approval/status questions — try "approval status".';
     }
 
     const reply = await withChatTimeout(

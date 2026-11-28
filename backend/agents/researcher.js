@@ -81,6 +81,7 @@ export class Researcher extends AgentBase {
 
     // JSON synthesis / query gen — use chat models, not Perplexity (unreliable JSON)
     this._synthesisChain = [
+      resolveProvider('grok'),
       resolveProvider('groq'),
       resolveProvider('claude'),
       resolveProvider('deepseek'),

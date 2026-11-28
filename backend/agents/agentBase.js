@@ -18,7 +18,7 @@
 import { getSupabase }    from '../supabaseClient.js';
 import { callAiProvider, resolveProvider } from '../aiProviders.js';
 
-/** DeepSeek primary, Groq fallback — resolved fresh each call (env changes without restart). */
+/** Grok primary, then the chain in aiProviders.js — resolved fresh each call (env changes without restart). */
 const LLM_CALL_OPTS = { fallback: true };
 import { notion }        from '../notionClient.js';
 import { getFrameworksForAgent } from '../skills/firmKnowledge.js';
@@ -29,10 +29,10 @@ import { assertChainLength, assertNonEmpty, MAX_UNVERIFIED_STEPS } from '../harn
 import { consumeBudget, withBudget, BudgetExceededError } from '../harness/budget.js';
 import { isPaused } from '../skills/systemFlags.js';
 
-// Default model follows AI_PROVIDER (e.g. deepseek) when set
+// Default model follows the resolved provider (AI_PROVIDER, default grok) when set
 const DEFAULT_MODEL = process.env.SYNTHESIZER_MODEL
-  || process.env.DEEPSEEK_MODEL
-  || 'deepseek-chat';
+  || process.env.XAI_MODEL
+  || 'grok-4.7';
 
 export class AgentBase {
   /**

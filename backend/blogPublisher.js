@@ -509,7 +509,7 @@ SEO keyword: ${input.seoKeyword || input.topic}`;
     });
     const { prompt: finalPrompt } = injectPersonaIntoPrompt({ persona, user: advocatedPrompt });
     const provider = resolveProvider(input.aiProvider || null) || resolveEditorialProvider();
-    if (!provider) throw new Error('No AI provider configured. Set CLAUDE_API_KEY, GROQ_API_KEY, GEMINI_API_KEY, or DEEPSEEK_API_KEY in .env');
+    if (!provider) throw new Error('No AI provider configured. Set XAI_API_KEY, CLAUDE_API_KEY, GROQ_API_KEY, GEMINI_API_KEY, or DEEPSEEK_API_KEY in .env');
     const blogSystemHint = `${buildContentAdvocateSystemBlock()}\n\nReturn strict, valid JSON only — no markdown fences, no commentary outside the JSON object.`;
     rawResponse = await callAiProvider(provider, finalPrompt, blogSystemHint);
   }
