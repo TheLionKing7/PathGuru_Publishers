@@ -3628,6 +3628,112 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // ── Marketer v1 (client acquisition; MARKETER_ENABLED=1 to run/send) ──────
+  // GET /api/marketer/unsubscribe?p=<prospectId>&t=<hmac> — PUBLIC opt-out link
+  if (req.method === 'GET' && path === '/api/marketer/unsubscribe') {
+    try {
+      const { unsubscribeProspect } = await import('./skills/marketer/marketer.js');
+      const r = await unsubscribeProspect(url.searchParams.get('p') || '', url.searchParams.get('t') || '');
+      res.writeHead(r.ok ? 200 : 400, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(r.ok
+        ? '<!doctype html><meta charset="utf-8"><title>Unsubscribed</title><body style="font-family:sans-serif;max-width:520px;margin:60px auto"><h2>You are unsubscribed</h2><p>Digital Fusion Labs (DigiFusion) will not email this address again.</p></body>'
+        : '<!doctype html><meta charset="utf-8"><title>Link not valid</title><body style="font-family:sans-serif;max-width:520px;margin:60px auto"><h2>This link is not valid</h2><p>Reply "unsubscribe" to the email instead and we will remove you.</p></body>');
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // GET /api/cron/marketer-run — enqueue today's prospect run (idempotent per UTC day)
+  if (req.method === 'GET' && path === '/api/cron/marketer-run') {
+    if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
+    try {
+      const { scheduleDailyRun } = await import('./skills/marketer/marketer.js');
+      json(res, await scheduleDailyRun());
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // GET /api/cron/marketer-send — send approved outreach within window + cap
+  if (req.method === 'GET' && path === '/api/cron/marketer-send') {
+    if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
+    try {
+      const { runSendTick } = await import('./skills/marketer/marketer.js');
+      json(res, await runSendTick());
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // GET /api/marketer/status — funnel counts (operator)
+  if (req.method === 'GET' && path === '/api/marketer/status') {
+    try {
+      const { getMarketerStatus, formatMarketerStatusLine } = await import('./skills/marketer/marketer.js');
+      const status = await getMarketerStatus();
+      json(res, { ...status, line: formatMarketerStatusLine(status) });
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // GET /api/marketer/prospects?status=drafted&limit=50 (operator)
+  if (req.method === 'GET' && path === '/api/marketer/prospects') {
+    try {
+      const db = getSupabase();
+      if (!db) { err(res, 'Supabase not configured', 503); return; }
+      let q = db.from('marketer_prospect')
+        .select('id, domain, company_name, website, market, city, sector, contact_email, contact_source_url, source_url, consent_basis, fit_score, fit_reasons, status, lost_reason, drafted_at, approved_at, sent_at, replied_at, reply_sentiment, lead_id, last_error, created_at, updated_at')
+        .order('updated_at', { ascending: false })
+        .limit(Math.min(200, parseInt(url.searchParams.get('limit') || '50', 10) || 50));
+      const st = url.searchParams.get('status');
+      if (st) q = q.eq('status', st);
+      const { data, error } = await q;
+      if (error) { err(res, error.message, 500); return; }
+      json(res, { prospects: data || [] });
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // POST /api/marketer/run — enqueue a prospect run now (operator; still needs MARKETER_ENABLED=1)
+  if (req.method === 'POST' && path === '/api/marketer/run') {
+    try {
+      const { scheduleDailyRun } = await import('./skills/marketer/marketer.js');
+      json(res, await scheduleDailyRun({ force: true }));
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // POST /api/marketer/prospects/:id/outcome { outcome: 'won'|'lost', note } (operator)
+  if (req.method === 'POST' && /^\/api\/marketer\/prospects\/[^/]+\/outcome$/.test(path)) {
+    try {
+      const body = await readBody(req);
+      const { setProspectOutcome } = await import('./skills/marketer/marketer.js');
+      const r = await setProspectOutcome(decodeURIComponent(path.split('/')[4]), body.outcome, { note: body.note || '' });
+      if (!r.ok) { err(res, r.error, 400); return; }
+      json(res, r);
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // POST /api/marketer/suppress { value: 'name@company.com' | 'company.com', reason } (operator)
+  if (req.method === 'POST' && path === '/api/marketer/suppress') {
+    try {
+      const body = await readBody(req);
+      const { suppress } = await import('./skills/marketer/compliance.js');
+      if (!body.value) { err(res, 'value required', 400); return; }
+      await suppress(getSupabase(), body.value, { reason: body.reason || 'manual', source: 'operator' });
+      json(res, { ok: true });
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // GET /api/marketer/zoho/accounts — setup helper: lists Zoho Mail accountIds (operator)
+  if (req.method === 'GET' && path === '/api/marketer/zoho/accounts') {
+    try {
+      const { listZohoAccounts, zohoMissingVars } = await import('./skills/marketer/zohoMail.js');
+      const missing = zohoMissingVars({ requireAccount: false });
+      if (missing.length) { err(res, `Set ${missing.join(', ')} first`, 400); return; }
+      json(res, { accounts: await listZohoAccounts(), missingForSending: zohoMissingVars() });
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
   // ── IP Factory ───────────────────────────────────────────────────────────
   if (req.method === 'POST' && path === '/api/ip-factory/synthesize') {
     try {
@@ -5050,6 +5156,31 @@ async function startup() {
       if (!r.skipped) console.log('[NexusSignals]', JSON.stringify({ ok: r.ok, commissionId: r.commissionId, query: r.query, error: r.error }));
     } catch (e) { console.warn('[NexusSignals] error:', e.message); }
   }, 60 * 60 * 1000);
+  // Marketer v1 — only when MARKETER_ENABLED=1. The daily run is enqueued on the
+  // job bus at MARKETER_RUN_UTC_HOUR (default 05:00 UTC = 06:00 WAT, so drafts are
+  // waiting for the 08:00 WAT briefing); the sender checks every 10 minutes and
+  // only sends inside business hours, under the daily cap, after approval.
+  if (process.env.MARKETER_ENABLED === '1') {
+    const runHour = parseInt(process.env.MARKETER_RUN_UTC_HOUR || '5', 10);
+    setInterval(async () => {
+      if (new Date().getUTCHours() !== runHour) return;
+      try {
+        const { scheduleDailyRun } = await import('./skills/marketer/marketer.js');
+        const r = await scheduleDailyRun();
+        if (r.taskId && !r.skipped) console.log('[Marketer] daily run enqueued', r.taskId);
+      } catch (e) { console.warn('[Marketer] schedule error:', e.message); }
+    }, 20 * 60 * 1000);
+    setInterval(async () => {
+      try {
+        const { runSendTick } = await import('./skills/marketer/marketer.js');
+        const r = await runSendTick();
+        if (r.sent || r.errors?.length) console.log('[Marketer] send tick', JSON.stringify({ sent: r.sent, deferred: r.deferred, blocked: r.blocked, errors: r.errors?.length }));
+      } catch (e) { console.warn('[Marketer] send tick error:', e.message); }
+    }, 10 * 60 * 1000);
+    console.log(`[Marketer] enabled — daily run at ${runHour}:00 UTC, sender every 10 min`);
+  } else {
+    console.log('[Marketer] disabled (set MARKETER_ENABLED=1 to start prospecting)');
+  }
   // NOTE: checkEscalationTriggers() is NOT called on startup — it runs inside
   // generateDailyBriefing() at 7am only. Calling it on every restart caused
   // a Chrome notification flood on every Render deploy/spin-up.

@@ -11,6 +11,12 @@ import { isWhatsAppOutboundRequest, isWhatsAppApprovalReceiptQuery } from './wha
 export async function buildReplyAfterApproval(approval) {
   if (!approval?.handled) return null;
 
+  // Marketer outreach: approve → queue for the capped sender; reject → redraft or drop.
+  if (approval.approvalType === 'marketer_outreach') {
+    const { onOutreachDecision } = await import('./marketer/marketer.js');
+    return onOutreachDecision(approval);
+  }
+
   if (approval.decision === 'approved') {
     if (approval.approvalType === 'blog_post' && approval.payload) {
       const { runApprovedBlogPublish } = await import('./blogApprovalFlow.js');

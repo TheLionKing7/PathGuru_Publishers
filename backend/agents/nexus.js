@@ -100,6 +100,26 @@ import {
 
 const CHAT_TIMEOUT_MS = Number(process.env.NEXUS_CHAT_TIMEOUT_MS || 25000);
 
+/** WhatsApp summary: first ~500 chars of the narrative, plus the Marketer line intact. */
+function briefingSummary(briefing) {
+  const text = String(briefing || '');
+  const i = text.lastIndexOf('\n\n📈 ');
+  if (i === -1) return text.slice(0, 500);
+  return `${text.slice(0, Math.min(i, 500)).trim()}${i > 500 ? '…' : ''}\n\n${text.slice(i + 2).slice(0, 400)}`;
+}
+
+/** Verified Marketer funnel counts, appended verbatim (never paraphrased by the model). */
+async function appendMarketerStatus(briefing) {
+  try {
+    const { getMarketerStatus, formatMarketerStatusLine } = await import('../skills/marketer/marketer.js');
+    const line = formatMarketerStatusLine(await getMarketerStatus());
+    return `${String(briefing || '').trim()}\n\n📈 ${line}`;
+  } catch (e) {
+    console.warn('[Nexus] marketer status unavailable for briefing:', e.message);
+    return briefing;
+  }
+}
+
 function withChatTimeout(promise, label = 'chat') {
   return Promise.race([
     promise,
@@ -580,6 +600,36 @@ export class Nexus extends AgentBase {
     const db = getSupabase();
     if (db && row?.id) {
       await db.from('inbound_message').update({ classification: category, extracted }).eq('id', row.id);
+    }
+
+    // Marketer: a reply to our outreach is matched to its prospect first. Opt-outs,
+    // declines and auto-replies get no draft; a positive reply gets a lead, a Nova
+    // prep job and the diagnostic-booking follow-up draft; anything else is drafted
+    // as a client enquiry. Matching never blocks the normal pipeline on error.
+    let marketerMatch = null;
+    try {
+      const { matchProspectReply } = await import('../skills/marketer/marketer.js');
+      marketerMatch = await matchProspectReply({ row, payload, category, extracted });
+    } catch (e) {
+      console.warn('[Nexus] marketer reply match failed:', e.message);
+    }
+    if (marketerMatch?.matched) {
+      if (marketerMatch.skipDraft) {
+        // Terminal "no reply" so a redelivery or the retry guard never drafts to an opt-out.
+        if (db && row?.id) await db.from('inbound_message').update({ status: 'rejected' }).eq('id', row.id);
+        return { id: row?.id || null, approvalId: null, needsReply: false, classification: category, extracted, draftSubject: null, draftBody: null, marketer: marketerMatch };
+      }
+      if (marketerMatch.draft?.body) {
+        const { subject: draftSubject, body: draftBody } = marketerMatch.draft;
+        if (db && row?.id) {
+          await db.from('inbound_message').update({ draft_subject: draftSubject, draft_body: draftBody, status: 'draft' }).eq('id', row.id);
+        }
+        const approvalId = await this._ensureEmailApprovalTask(row, payload, draftSubject, draftBody, category, extracted);
+        return { id: row?.id || null, approvalId, needsReply: true, classification: category, extracted, draftSubject, draftBody, marketer: marketerMatch };
+      }
+      if (marketerMatch.forceCategory && !shouldDraft(category)) {
+        return this._draftInboundReply(row, payload, marketerMatch.forceCategory, extracted);
+      }
     }
 
     // client_enquiry, partner_approach and not_a_fit draft; everything else is stored classified.
@@ -1829,13 +1879,15 @@ TRUTH RULES: Only mention tasks listed under ACTIVE / PENDING TASKS above. If OR
       briefing = rewrite;
     }
 
+    briefing = await appendMarketerStatus(briefing);
+
     await syncNotionCeoDashboard({ period: 'morning', briefingExcerpt: briefing, snap: ops }).catch((e) => {
       console.warn('[Nexus CEO] Notion/R2 ops sync failed (briefing still returned):', e.message);
     });
 
     return {
       briefing,
-      summary:     briefing.slice(0, 500),
+      summary:     briefingSummary(briefing),
       quality,
       ops,
       escalations,
@@ -1893,6 +1945,7 @@ CONSISTENCY RULES (hard constraints):
 
     let briefing = await callAiProvider(resolveProvider(), prompt, this.systemPrompt, CEO_LLM_OPTS);
     const quality = scoreCeoOutput({ text: briefing, outputType: 'briefing' });
+    briefing = await appendMarketerStatus(briefing);
 
     await syncNotionCeoDashboard({ period: 'evening', briefingExcerpt: briefing, snap: ops }).catch((e) => {
       console.warn('[Nexus CEO] Notion/R2 ops sync failed (briefing still returned):', e.message);
@@ -1900,7 +1953,7 @@ CONSISTENCY RULES (hard constraints):
 
     return {
       briefing,
-      summary:     briefing.slice(0, 500),
+      summary:     briefingSummary(briefing),
       quality,
       ops,
       period:      'evening',
@@ -2451,6 +2504,7 @@ No generic TOGAF/SAP language. Use DigiFusion framework names.`;
       { id: 'synthesizer', name: 'Synthesizer', role: 'Knowledge & IP Engine',   color: '#ec4899', status: 'idle', lastActivity: null, currentTask: null },
       { id: 'researcher',  name: 'Orion',       role: 'Research Agent',          color: '#06b6d4', status: 'idle', lastActivity: null, currentTask: null },
       { id: 'assistant',   name: 'Aria',        role: 'Lead Intake & Assistant', color: '#84cc16', status: 'idle', lastActivity: null, currentTask: null },
+      { id: 'marketer',    name: 'Marketer',    role: 'Client Acquisition',      color: '#f97316', status: 'idle', lastActivity: null, currentTask: null },
     ];
 
     // If the database is unavailable, do not represent unknown status as idle.

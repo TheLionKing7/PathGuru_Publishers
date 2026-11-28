@@ -45,6 +45,7 @@ const AGENT_MODULES = {
   synthesizer: () => import('../agents/synthesizer.js'),
   researcher:  () => import('../agents/researcher.js'),
   assistant:   () => import('../agents/assistant.js'),
+  marketer:    () => import('../agents/marketer.js'),
 };
 
 export const RUNNABLE_AGENT_IDS = Object.freeze(Object.keys(AGENT_MODULES));

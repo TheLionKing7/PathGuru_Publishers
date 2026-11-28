@@ -62,6 +62,7 @@ function approvalTypeLabel(type) {
     email_reply:         'Email reply',
     blog_post:           'Blog post',
     content_commission:  'Content commission',
+    marketer_outreach:   'Outreach email',
   };
   return map[type] || 'Approval';
 }
@@ -82,6 +83,16 @@ function buildFactsMarkdown(approvalType, payload) {
     if (p.recommendedAuthor) lines.push(`*Author:* ${p.recommendedAuthor}`);
     if (p.recommendedTone) lines.push(`*Tone:* ${p.recommendedTone}`);
     return lines.join('\n');
+  }
+  if (approvalType === 'marketer_outreach') {
+    return [
+      `*Company:* ${p.company || '—'} — ${p.website || '—'}`,
+      `*Market:* ${p.market || '—'} · ${p.city || '—'} · ${p.sector || '—'} · fit ${p.fitScore ?? '—'}/5`,
+      `*Why:* ${p.fitReasons || '—'}`,
+      `*To:* ${p.to || '—'} (public business address: ${p.contactSourceUrl || '—'})`,
+      `*Subject:* ${p.draftSubject || '—'}`,
+      `_Sender identity + opt-out footer is added automatically. Sends in business hours within the daily cap._`,
+    ].join('\n');
   }
   if (approvalType === 'content_commission' && p.angle) {
     return `*Angle:* ${p.angle}`;
