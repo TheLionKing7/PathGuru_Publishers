@@ -45,8 +45,8 @@
  * It does not touch /api/cron/*. Those already have their own gate in
  * cronAuth.js, driven by CRON_SECRET, and layering a second mechanism over
  * them would break every external scheduler the moment this deployed. Cron
- * security is a CRON_SECRET problem and it stays one — but note the warning
- * this module prints at boot when that secret is missing.
+ * security is a CRON_SECRET problem and it stays one. cronAuth.js fails closed:
+ * with no CRON_SECRET those routes answer 503 rather than running.
  */
 
 import { createHmac, timingSafeEqual, randomBytes } from 'node:crypto';

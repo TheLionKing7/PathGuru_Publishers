@@ -80,7 +80,8 @@ import {
   getFirmIpDownloadUrl,
   getFirmIpDocumentBytes,
 } from './cloudflareR2.js';
-import { verifyCronAuth, cronAuthFail, isCronAuthRequired } from './http/cronAuth.js';
+import { verifyCronAuth, cronAuthFail, isCronAuthRequired, isCronOpenForDev } from './http/cronAuth.js';
+import { applySecurityHeaders } from './http/securityHeaders.js';
 import {
   applyCors, isPublicPath, verifyOperator, operatorAuthFail,
   isOperatorAuthConfigured, checkPassword, issueSession,
@@ -274,6 +275,7 @@ async function twilioNotificationsHealth() {
 }
 
 const server = createServer(async (req, res) => {
+  applySecurityHeaders(res);
   cors(req, res);
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
@@ -377,21 +379,16 @@ const server = createServer(async (req, res) => {
 
   // ── Health (full diagnostics — Render dashboard; avoid for 5-min keep-alive) ──
   if (path === '/health') {
-    const platform    = buildPlatformConfig();
-    const paused      = await isPaused();
+    // Unauthenticated: keep this to liveness + two coarse flags. Which Slack vars
+    // are missing and which products exist are operator-only details.
+    const paused       = await isPaused();
     const slackMissing = getMissingSlackVars();
     json(res, {
       status:  'ok',
       service: 'DigiFusion Command',
-      version: '3.0',
       ts:      new Date().toISOString(),
       paused,
       slackConfigured: slackMissing.length === 0,
-      slackMissing,
-      platform: {
-        products: platform.products.map(p => p.id),
-        hybrid:   platform.hybrid,
-      },
     });
     return;
   }
@@ -4926,8 +4923,13 @@ async function startup() {
   logSlackConfigStatus();
   if (isCronAuthRequired()) {
     console.log('[Cron] CRON_SECRET set — external /api/cron/* routes require auth');
+  } else if (isCronOpenForDev()) {
+    console.warn('[Cron] CRON_SECRET not set but CRON_ALLOW_UNAUTHENTICATED=1 (non-production) — cron routes are OPEN for local dev.');
   } else {
-    console.warn('[Cron] CRON_SECRET not set — /api/cron/* and CEO POST routes are open. Set on Render for production.');
+    console.error(
+      '[Cron] CRON_SECRET is NOT SET — /api/cron/* and the CEO POST briefing routes are DISABLED (503). ' +
+      'Set CRON_SECRET on Render AND on the pathguru-webhook Worker (same value) or the 06:00 digest and 04:00 purge will not run.',
+    );
   }
   const PULSE_SWEEP_INTERVAL_MS = parseInt(process.env.PULSE_SWEEP_INTERVAL_MS || '300000', 10);
   setInterval(async () => {
