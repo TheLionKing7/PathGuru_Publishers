@@ -3283,7 +3283,8 @@ const server = createServer(async (req, res) => {
   if (req.method === 'POST' && path === '/api/agents/nexus/daily-briefing') {
     if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
     try {
-      json(res, await AGENTS.nexus.generateDailyBriefing());
+      // Idempotent per UTC day; ?force=1 regenerates without re-sending WhatsApp.
+      json(res, await runScheduledBriefing('morning', 'POST /api/agents/nexus/daily-briefing', { force: url.searchParams.get('force') === '1' }));
     } catch (e) { err(res, e.message, 500); }
     return;
   }
@@ -3303,10 +3304,7 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && path === '/api/cron/morning-briefing') {
     if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
     try {
-      const briefing = await AGENTS.nexus.generateDailyBriefing();
-      const { sendImmediate } = await import('./skills/notifier.js');
-      await sendImmediate('DigiFusion Daily Briefing', briefing?.summary || 'Daily briefing ready.', 'whatsapp');
-      json(res, briefing);
+      json(res, await runScheduledBriefing('morning', 'GET /api/cron/morning-briefing'));
     } catch (e) {
       console.error('[Cron] morning-briefing failed:', e.message);
       err(res, e.message, 500);
@@ -3514,10 +3512,7 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && path === '/api/cron/evening-briefing') {
     if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
     try {
-      const briefing = await AGENTS.nexus.generateEveningBriefing();
-      const { sendImmediate } = await import('./skills/notifier.js');
-      await sendImmediate('DigiFusion Evening Briefing', briefing?.summary || 'Evening briefing ready.', 'whatsapp');
-      json(res, briefing);
+      json(res, await runScheduledBriefing('evening', 'GET /api/cron/evening-briefing'));
     } catch (e) { err(res, e.message, 500); }
     return;
   }
@@ -3717,7 +3712,7 @@ const server = createServer(async (req, res) => {
   if (req.method === 'POST' && path === '/api/agents/nexus/evening-briefing') {
     if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
     try {
-      json(res, await AGENTS.nexus.generateEveningBriefing());
+      json(res, await runScheduledBriefing('evening', 'POST /api/agents/nexus/evening-briefing', { force: url.searchParams.get('force') === '1' }));
     } catch (e) { err(res, e.message, 500); }
     return;
   }
@@ -5025,40 +5020,47 @@ async function startup() {
   // a Chrome notification flood on every Render deploy/spin-up.
 }
 
-function scheduleDailyBriefing() {
-  function msUntil7am() {
-    const now = new Date();
-    const next = new Date(now);
-    next.setHours(7, 0, 0, 0);
-    if (next <= now) next.setDate(next.getDate() + 1);
-    return next - now;
-  }
-  setTimeout(async function run() {
-    try {
-      const briefing = await AGENTS.nexus.generateDailyBriefing();
+/**
+ * One briefing per period per UTC day, whoever triggers it. The in-process
+ * timers below are the source of truth (07:00 and 18:00 UTC = 08:00 / 19:00
+ * WAT); the cron/POST routes stay for external schedulers but become no-ops
+ * once today's slot has run (skills/briefingSlot.js, table briefing_run).
+ * force=true (manual ?force=1) regenerates without re-sending WhatsApp.
+ */
+async function runScheduledBriefing(period, source, { force = false } = {}) {
+  const { runBriefingOnce } = await import('./skills/briefingSlot.js');
+  const morning = period === 'morning';
+  const result = await runBriefingOnce(period, {
+    source,
+    force,
+    generate: () => (morning ? AGENTS.nexus.generateDailyBriefing() : AGENTS.nexus.generateEveningBriefing()),
+    deliver: force ? null : async (briefing) => {
       const { sendImmediate } = await import('./skills/notifier.js');
-      await sendImmediate('DigiFusion Daily Briefing', briefing?.summary || 'Daily briefing ready.', 'whatsapp');
-    } catch(e) { console.warn('[Nexus] Daily briefing error:', e.message); }
-    setTimeout(run, 24 * 60 * 60 * 1000);
-  }, msUntil7am());
+      await sendImmediate(
+        morning ? 'DigiFusion Daily Briefing' : 'DigiFusion Evening Briefing',
+        briefing?.summary || (morning ? 'Daily briefing ready.' : 'Evening briefing ready.'),
+        'whatsapp',
+      );
+    },
+  });
+  return result.briefing ? { ...result.briefing, slot: { period, slotDate: result.slotDate, forced: !!result.forced } } : result;
 }
 
-function scheduleEveningBriefing() {
-  function msUntil6pm() {
-    const now = new Date();
-    const next = new Date(now);
-    next.setHours(18, 0, 0, 0);
-    if (next <= now) next.setDate(next.getDate() + 1);
-    return next - now;
-  }
-  setTimeout(async function run() {
-    try {
-      const briefing = await AGENTS.nexus.generateEveningBriefing();
-      const { sendImmediate } = await import('./skills/notifier.js');
-      await sendImmediate('DigiFusion Evening Briefing', briefing?.summary || 'Evening briefing ready.', 'whatsapp');
-    } catch (e) { console.warn('[Nexus] Evening briefing error:', e.message); }
-    setTimeout(run, 24 * 60 * 60 * 1000);
-  }, msUntil6pm());
+const BRIEFING_HOURS_UTC = { morning: 7, evening: 18 };
+
+function scheduleBriefing(period) {
+  import('./skills/briefingSlot.js').then(({ msUntilUtcHour }) => {
+    const fire = async () => {
+      try { await runScheduledBriefing(period, `in-process ${BRIEFING_HOURS_UTC[period]}:00 UTC timer`); }
+      catch (e) { console.warn(`[Nexus] ${period} briefing error:`, e.message); }
+      // Re-arm from the clock each time (no 24 h drift).
+      setTimeout(fire, msUntilUtcHour(BRIEFING_HOURS_UTC[period]));
+    };
+    setTimeout(fire, msUntilUtcHour(BRIEFING_HOURS_UTC[period]));
+  }).catch((e) => console.warn('[Nexus] briefing scheduler failed to start:', e.message));
 }
+
+function scheduleDailyBriefing() { scheduleBriefing('morning'); }
+function scheduleEveningBriefing() { scheduleBriefing('evening'); }
 
 
