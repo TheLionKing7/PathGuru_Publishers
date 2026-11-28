@@ -11,9 +11,54 @@ import { getSupabase } from '../supabaseClient.js';
 import { isPaused } from './systemFlags.js';
 import { normaliseAddress } from './inboundEmail.js';
 import { recordSend } from './outboundRate.js';
+import { computeBackoffMs, isRateLimitError } from './retryPolicy.js';
 
 const MAX_PER_DRAIN = 25;
 const MAX_ATTEMPTS = 5;
+/** A 429 defers the row without spending an attempt, up to this many times (~10 h of backoff). */
+export const MAX_RATE_LIMIT_DEFERS = 12;
+/** Kinds whose handler calls an LLM — after one 429 the rest wait for the next drain. */
+const LLM_KINDS = new Set(['inbound_email']);
+
+/**
+ * Decide what happens to a row whose dispatch threw.
+ *   429 / rate limit → back to pending, attempt refunded, next_attempt_at backs
+ *                      off exponentially (honours retry-after), up to
+ *                      MAX_RATE_LIMIT_DEFERS times — then it counts like any error
+ *   other error      → pending with exponential backoff, failed at MAX_ATTEMPTS
+ */
+export function planRetry(row, err, nowMs = Date.now()) {
+  const attempts = row.attempts || 1;
+  const hits = row.rate_limit_hits || 0;
+  const message = String(err?.message || err).slice(0, 500);
+  if (isRateLimitError(err) && hits < MAX_RATE_LIMIT_DEFERS) {
+    const delay = computeBackoffMs(hits + 1, { baseMs: 2 * 60_000, capMs: 60 * 60_000, retryAfterMs: err?.retryAfterMs ?? null });
+    return {
+      rateLimited: true,
+      patch: {
+        status:          'pending',
+        attempts:        Math.max(0, attempts - 1),
+        rate_limit_hits: hits + 1,
+        next_attempt_at: new Date(nowMs + delay).toISOString(),
+        last_error:      `rate limited (deferred ${hits + 1}/${MAX_RATE_LIMIT_DEFERS}): ${message}`.slice(0, 500),
+        claimed_at:      null,
+        updated_at:      new Date(nowMs).toISOString(),
+      },
+    };
+  }
+  const failed = attempts >= MAX_ATTEMPTS;
+  const delay = computeBackoffMs(attempts, { baseMs: 60_000, capMs: 30 * 60_000 });
+  return {
+    rateLimited: isRateLimitError(err),
+    patch: {
+      status:          failed ? 'failed' : 'pending',
+      next_attempt_at: failed ? null : new Date(nowMs + delay).toISOString(),
+      last_error:      message,
+      claimed_at:      null,
+      updated_at:      new Date(nowMs).toISOString(),
+    },
+  };
+}
 
 /**
  * Reset rows stuck in `claimed` (a drain crashed mid-processing) back to
@@ -215,9 +260,12 @@ export async function drainWebhookQueue({ db = getSupabase() } = {}) {
 
   const reaped = await reapStaleWebhooks({ db });
 
+  const nowIso = new Date().toISOString();
   const { data: pending } = await db.from('webhook_queue')
     .select('*')
     .eq('status', 'pending')
+    // Backed-off rows wait for their slot instead of hammering the same limit.
+    .or(`next_attempt_at.is.null,next_attempt_at.lte.${nowIso}`)
     .order('created_at', { ascending: true })
     .limit(MAX_PER_DRAIN);
 
@@ -232,9 +280,15 @@ export async function drainWebhookQueue({ db = getSupabase() } = {}) {
     succeeded: 0,
     failed: 0,
     byKind: { slack: 0, whatsapp: 0, whatsapp_status: 0, inbound_email: 0, outbound_sent: 0 },
+    rateLimited: 0,
+    deferred: 0,
   };
 
+  let llmBlocked = false;
   for (const row of rows) {
+    // After a 429 in this drain, leave the remaining LLM rows pending (unclaimed,
+    // no attempt spent) for the next drain instead of burning them in one burst.
+    if (llmBlocked && LLM_KINDS.has(row.kind)) { summary.deferred++; continue; }
     const claimed = await claimRow(db, row, new Date().toISOString());
     if (!claimed) continue; // another drain claimed it — skip
 
@@ -254,18 +308,15 @@ export async function drainWebhookQueue({ db = getSupabase() } = {}) {
         summary.byKind[claimed.kind] = (summary.byKind[claimed.kind] || 0) + 1;
       }
     } catch (e) {
-      summary.failed++;
-      const attempts = claimed.attempts || 1;
-      const failed = attempts >= MAX_ATTEMPTS;
-      await db.from('webhook_queue')
-        .update({
-          status:     failed ? 'failed' : 'pending',
-          last_error: String(e.message || e).slice(0, 500),
-          claimed_at: null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', claimed.id);
-      console.warn(`[WebhookQueue] ${claimed.kind} dispatch failed (attempt ${attempts}):`, e.message);
+      const { rateLimited, patch } = planRetry(claimed, e);
+      if (rateLimited) {
+        summary.rateLimited++;
+        if (LLM_KINDS.has(claimed.kind)) llmBlocked = true;
+      }
+      if (patch.status === 'failed') summary.failed++;
+      else summary.deferred++;
+      await db.from('webhook_queue').update(patch).eq('id', claimed.id);
+      console.warn(`[WebhookQueue] ${claimed.kind} dispatch failed (attempt ${claimed.attempts || 1}, ${patch.status}${patch.next_attempt_at ? ` until ${patch.next_attempt_at}` : ''}):`, e.message);
     }
   }
 

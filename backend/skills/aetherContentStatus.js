@@ -15,6 +15,7 @@ const COMMISSION_STATUS = {
   research_review: 'research review',
   synthesising: 'research synthesis in progress',
   drafting: 'Aether is drafting the post',
+  draft_failed: 'the draft attempt failed and will be retried automatically',
   draft_review: 'the draft is complete and awaiting review',
   publishing: 'publishing in progress',
   published: 'published',

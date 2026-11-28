@@ -16,11 +16,11 @@ const t = (name, cond) => { cond ? (pass++, console.log('  PASS', name)) : (fail
 
 const REQUIRED = [
   'intake', 'assessing', 'angle_review', 'researching', 'research_review',
-  'synthesising', 'drafting', 'draft_review', 'publishing', 'published', 'abandoned',
-];
+  'synthesising', 'drafting', 'draft_failed', 'draft_review', 'publishing', 'published', 'abandoned',
+]; // 0046 added draft_failed
 
 console.log('— statuses match the SQL check constraint —');
-t('exactly 11 statuses', CONTENT_COMMISSION_STATUSES.length === 11);
+t('exactly 12 statuses', CONTENT_COMMISSION_STATUSES.length === 12);
 t('same order as the constraint', JSON.stringify(CONTENT_COMMISSION_STATUSES) === JSON.stringify(REQUIRED));
 
 const baseRow = { id: 'c1', status: 'intake', slack_channel: 'C-T', slack_thread_ts: 'ts.1', source_note: null };

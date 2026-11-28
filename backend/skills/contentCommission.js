@@ -11,10 +11,10 @@ import { getSupabase } from '../supabaseClient.js';
 import { postSlackMessage } from './slackNotify.js';
 import { callAiProvider, resolveProvider } from '../aiProviders.js';
 
-/** Must stay in sync with the check constraint in 0038_content_commission.sql. */
+/** Must stay in sync with the check constraint in 0038/0046 (draft_failed added in 0046). */
 export const CONTENT_COMMISSION_STATUSES = [
   'intake', 'assessing', 'angle_review', 'researching', 'research_review',
-  'synthesising', 'drafting', 'draft_review', 'publishing', 'published', 'abandoned',
+  'synthesising', 'drafting', 'draft_failed', 'draft_review', 'publishing', 'published', 'abandoned',
 ];
 
 const TERMINAL_STATUSES = new Set(['published', 'abandoned']);
@@ -139,7 +139,7 @@ export async function updateContentCommission({ id, fields = {}, db = getSupabas
 export const MAX_ACTIVE_COMMISSIONS = 3;
 export const ACTIVE_STATUSES = [
   'intake', 'assessing', 'angle_review', 'researching',
-  'research_review', 'synthesising', 'drafting',
+  'research_review', 'synthesising', 'drafting', 'draft_failed',
 ];
 
 /** Refuse a fourth commission while three are between intake and draft_review. */

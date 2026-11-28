@@ -550,6 +550,13 @@ export class Nexus extends AgentBase {
 
     // Retry guard: if this message was already classified, reuse the stored result.
     if (row?.classification) {
+      // Classified but never drafted (e.g. the draft call hit a 429 on the first
+      // attempt): draft it now instead of returning early with nothing. A throw
+      // here propagates to the webhook queue, which retries with backoff.
+      const terminal = ['sent', 'rejected', 'approved'].includes(row.status);
+      if (!row.draft_body && !terminal && shouldDraft(row.classification)) {
+        return this._draftInboundReply(row, payload, row.classification, row.extracted || {}, { retried: true });
+      }
       let approvalId = row.approval_task_id || null;
       if (row.draft_body && !approvalId) {
         approvalId = await this._ensureEmailApprovalTask(row, payload, row.draft_subject, row.draft_body, row.classification, row.extracted);
@@ -587,6 +594,40 @@ export class Nexus extends AgentBase {
       };
     }
 
+    return this._draftInboundReply(row, payload, category, extracted);
+  }
+
+  /**
+   * Operator recovery: re-run the pipeline for a stored inbound message that was
+   * classified as draftable but never drafted (or never classified at all).
+   * Nothing is sent — the draft goes to the normal approval gate.
+   */
+  async redraftInboundMessage(id) {
+    const db = getSupabase();
+    if (!db) throw new Error('Supabase not configured');
+    const { data: row, error } = await db.from('inbound_message').select('*').eq('id', id).maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!row) return { ok: false, error: 'inbound message not found' };
+    if (row.draft_body) return { ok: false, error: 'already drafted', approvalId: row.approval_task_id || null };
+    const payload = {
+      messageId: row.message_id, threadId: row.thread_id, from: row.from_addr, to: row.to_addr,
+      subject: row.subject, body: row.body, receivedAt: row.received_at,
+    };
+    if (!row.message_id) {
+      // No dedupe key: run the stages directly against this row.
+      const { category, extracted } = row.classification
+        ? { category: row.classification, extracted: row.extracted || {} }
+        : await this.classifyInboundEmail(payload);
+      if (!row.classification) await db.from('inbound_message').update({ classification: category, extracted }).eq('id', row.id);
+      if (!shouldDraft(category)) return { ok: true, classification: category, needsReply: false };
+      return { ok: true, ...(await this._draftInboundReply(row, payload, category, extracted, { retried: true })) };
+    }
+    return { ok: true, ...(await this.processInboundEmail(payload)) };
+  }
+
+  /** Stage 2 + 3 for one classified inbound message: draft, store, queue approval. */
+  async _draftInboundReply(row, payload, category, extracted, { retried = false } = {}) {
+    const db = getSupabase();
     // Stage 2 + 3 — grounded composition + fixed shape (a decline for not_a_fit).
     const { draftSubject, draftBody: rawDraftBody } = await this.draftEmailReply(payload, extracted, category);
     // System post-processing before storage: strip any leaked internal name and
@@ -614,6 +655,7 @@ export class Nexus extends AgentBase {
       extracted,
       draftSubject,
       draftBody,
+      ...(retried ? { redrafted: true } : {}),
     };
   }
 
