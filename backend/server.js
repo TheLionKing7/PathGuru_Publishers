@@ -1099,6 +1099,8 @@ const server = createServer(async (req, res) => {
         err(res, 'Task storage unavailable — configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY on Render', 503);
         return;
       }
+      const { RUNNABLE_AGENT_IDS, kickJobRunner } = await import('./skills/jobRunner.js');
+      const runnable = Boolean(agent_id && RUNNABLE_AGENT_IDS.includes(agent_id));
       const taskRow = {
         title,
         description:  description || null,
@@ -1109,30 +1111,13 @@ const server = createServer(async (req, res) => {
         type:         type || 'general',
         due_at:       due_at || null,
         input:        description ? { instruction: description } : null,
+        // Assigned to a real agent → the job runner claims it (durable, retried,
+        // dead-lettered), instead of a fire-and-forget promise a restart loses.
+        runnable,
       };
       const { data, error: dbErr } = await db.from('tasks').insert(taskRow).select().single();
       if (dbErr) { err(res, dbErr.message, 500); return; }
-
-      // If an agent is assigned, dispatch with full lifecycle management
-      // so the task moves through pending → in_progress → completed/failed
-      // and never gets stuck triggering escalation alerts.
-      if (agent_id && data) {
-        const agentMap = { nexus, atlas, nova, aether, pulse, synthesizer, researcher };
-        const agent = agentMap[agent_id];
-        if (agent) {
-          const taskId = data.id;
-          (async () => {
-            try {
-              if (taskId && typeof agent.startTask === 'function') await agent.startTask(taskId);
-              const result = await agent.execute({ ...data, instruction: description || title });
-              if (taskId && typeof agent.completeTask === 'function') await agent.completeTask(taskId, result);
-            } catch (e) {
-              console.warn(`[Server] Task dispatch to ${agent_id} failed:`, e.message);
-              if (taskId && typeof agent.failTask === 'function') await agent.failTask(taskId, e.message);
-            }
-          })();
-        }
-      }
+      if (runnable) kickJobRunner();
 
       // Nexus acknowledges task creation to owner via WhatsApp SMS only (no Chrome push)
       const agentLabel    = agent_id ? agent_id.charAt(0).toUpperCase() + agent_id.slice(1) : 'Unassigned';
@@ -3028,7 +3013,10 @@ const server = createServer(async (req, res) => {
     try {
       await readRawBody(req); // drain the request stream (unused by this route)
       const { drainWebhookQueue } = await import('./skills/webhookQueue.js');
-      json(res, await drainWebhookQueue());
+      const summary = await drainWebhookQueue();
+      // The Worker's 5-minute wake is also the job bus safety net.
+      import('./skills/jobRunner.js').then((m) => m.tickOnce()).catch((e) => console.warn('[JobRunner] drain tick:', e.message));
+      json(res, summary);
     } catch (e) {
       console.error('[Queue] drain error:', e.message);
       err(res, e.message, 500);
@@ -3532,6 +3520,47 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && path === '/api/cron/process-scheduled-content') {
     json(res, { error: 'content is now commissioned, not scheduled — see /api/content/commission' }, 410);
     return;
+  }
+
+  // GET /api/cron/run-jobs — one agent job bus tick (safety net for the in-process runner)
+  if (req.method === 'GET' && path === '/api/cron/run-jobs') {
+    if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
+    try {
+      const { tickOnce } = await import('./skills/jobRunner.js');
+      json(res, await tickOnce());
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // GET /api/agents/jobs — job bus status + recent dead letters (operator)
+  if (req.method === 'GET' && path === '/api/agents/jobs') {
+    try {
+      const db = getSupabase();
+      if (!db) { err(res, 'Supabase not configured', 503); return; }
+      const { getJobBusStats } = await import('./skills/jobRunner.js');
+      const status = url.searchParams.get('status');
+      let q = db.from('tasks')
+        .select('id, title, agent_id, status, attempts, max_attempts, next_attempt_at, error, created_at, completed_at')
+        .eq('runnable', true).order('created_at', { ascending: false }).limit(50);
+      if (status) q = q.eq('status', status);
+      const { data, error } = await q;
+      if (error) { err(res, error.message, 500); return; }
+      json(res, { stats: await getJobBusStats({ db }), jobs: data || [] });
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // POST /api/agents/jobs/:id/retry — requeue a dead-lettered/failed job (operator)
+  {
+    const m = req.method === 'POST' && path.match(/^\/api\/agents\/jobs\/([0-9a-f-]{36})\/retry$/i);
+    if (m) {
+      try {
+        const { retryJob } = await import('./skills/jobRunner.js');
+        const r = await retryJob(m[1]);
+        r.ok ? json(res, r) : err(res, r.error, 404);
+      } catch (e) { err(res, e.message, 500); }
+      return;
+    }
   }
 
   // GET /api/cron/process-orchestration — due campaign steps → agent delegation
@@ -4944,6 +4973,12 @@ async function startup() {
   }, 5 * 60 * 1000);
   scheduleDailyBriefing();
   scheduleEveningBriefing();
+  // Agent job bus — the one consumer of agent handoffs (tasks.runnable = true).
+  try {
+    const { startJobRunner, tickOnce } = await import('./skills/jobRunner.js');
+    startJobRunner();
+    tickOnce().catch(() => {});
+  } catch (e) { console.warn('[JobRunner] start failed:', e.message); }
   // Process due orchestration campaign steps — every 15 minutes
   setInterval(async () => {
     try {

@@ -18,6 +18,7 @@
  *   9. Team chat           — direct line between Boss and the agent network
  */
 
+import { touchAgent } from '../skills/agentActivity.js';
 import { AgentBase }      from './agentBase.js';
 import { getSupabase }    from '../supabaseClient.js';
 import { callAiProvider, resolveProvider } from '../aiProviders.js';
@@ -1056,49 +1057,31 @@ export class Nexus extends AgentBase {
       return this.orchestrate(message);
     }
 
-    const { data: task, error } = await db.from('tasks').insert({
-      title: `[${intent.agentId}] ${intent.title}`,
+    // Durable handoff: the job runner claims this row within ~1 s, survives
+    // restarts/deploys (stale claims are requeued) and retries with backoff.
+    const { enqueueAgentJob, RUNNABLE_AGENT_IDS } = await import('../skills/jobRunner.js');
+    if (!RUNNABLE_AGENT_IDS.includes(intent.agentId)) {
+      return { type: 'task_failed', agent: intent.agentId, error: 'No executable agent is registered for this instruction.' };
+    }
+    const title = `[${intent.agentId}] ${intent.title}`;
+    const taskId = await enqueueAgentJob({
+      agentId:     intent.agentId,
+      title,
       description: message,
-      agent_id: intent.agentId,
-      created_by: 'nexus',
-      status: 'pending',
-      priority: 3,
-      type: intent.type,
+      type:        intent.type,
+      priority:    3,
+      createdBy:   'nexus',
       input: {
         instruction: message,
         ...(intent.action ? { action: intent.action, topic: message } : {}),
       },
-    }).select().single();
-    if (error || !task?.id) {
-      return { type: 'task_failed', agent: intent.agentId, error: error?.message || 'Could not create a tracked task.' };
+      db,
+    });
+    if (!taskId) {
+      return { type: 'task_failed', agent: intent.agentId, error: 'Could not create a tracked task.' };
     }
 
-    const agentLoaders = {
-      aether: () => import('./aether.js'),
-      atlas: () => import('./atlas.js'),
-      nova: () => import('./nova.js'),
-      pulse: () => import('./pulse.js'),
-      synthesizer: () => import('./synthesizer.js'),
-    };
-    const loadAgent = agentLoaders[intent.agentId];
-    if (!loadAgent) return { type: 'task_failed', agent: intent.agentId, error: 'No executable agent is registered for this instruction.' };
-
-    loadAgent()
-      .then((module) => module[intent.agentId].run({
-        ...task,
-        ...(task.input && typeof task.input === 'object' ? task.input : {}),
-        instruction: message,
-      }))
-      .catch(async (dispatchError) => {
-        console.error(`[Nexus] Chat task dispatch to ${intent.agentId} failed:`, dispatchError.message);
-        await db.from('tasks').update({
-          status: 'failed',
-          error: dispatchError.message,
-          completed_at: new Date().toISOString(),
-        }).eq('id', task.id);
-      });
-
-    return { type: 'task_started', agent: intent.agentId, taskId: task.id, title: task.title };
+    return { type: 'task_started', agent: intent.agentId, taskId, title };
   }
 
   async orchestrate(instruction, options = {}) {
@@ -1212,7 +1195,7 @@ export class Nexus extends AgentBase {
       if (nextStep === 'bd_brief' || nextStep === 'strategy') {
         try {
           const { atlas } = await import('./atlas.js');
-          if (placeholderTaskId) await this.startTask(placeholderTaskId);
+          if (placeholderTaskId) await atlas.startTask(placeholderTaskId);
           const bdPrompt = `You are Atlas, DigiFusion's BD specialist. Using the research findings below, produce a structured business development strategy brief.
 
 RESEARCH FINDINGS:
@@ -1220,7 +1203,7 @@ ${researchBrief.slice(0, 3000)}
 
 Apply the Deal Engine framework: identify the opportunity, the ideal prospect profile, the winning angle, key objections, and recommended next actions. Be specific and actionable.`;
           const brief = await atlas.chat(bdPrompt);
-          if (placeholderTaskId) await this.completeTask(placeholderTaskId, { resultReference: { brief: String(brief || '').slice(0, 4000) } });
+          if (placeholderTaskId) await atlas.completeTask(placeholderTaskId, { resultReference: { brief: String(brief || '').slice(0, 4000) } });
           return {
             type:    'bd_brief_ready',
             agent:   'atlas',
@@ -1229,7 +1212,7 @@ Apply the Deal Engine framework: identify the opportunity, the ideal prospect pr
           };
         } catch (e) {
           console.error('[Nexus] Atlas dispatch failed:', e.message);
-          if (placeholderTaskId) await this.failTask(placeholderTaskId, e.message);
+          if (placeholderTaskId) await (await import('./atlas.js')).atlas.failTask(placeholderTaskId, e.message);
         }
       }
 
@@ -1237,7 +1220,7 @@ Apply the Deal Engine framework: identify the opportunity, the ideal prospect pr
       if (nextStep === 'automation') {
         try {
           const { nova } = await import('./nova.js');
-          if (placeholderTaskId) await this.startTask(placeholderTaskId);
+          if (placeholderTaskId) await nova.startTask(placeholderTaskId);
           const novaPrompt = `You are Nova, DigiFusion's AI & SaaS automation specialist. Using the research findings below, design an AI automation or SaaS solution architecture.
 
 RESEARCH FINDINGS:
@@ -1245,7 +1228,7 @@ ${researchBrief.slice(0, 3000)}
 
 Apply the Automation Velocity Engine (AVE) framework: identify the automation opportunity, map the workflow, recommend the AI/SaaS stack, outline the implementation phases, and estimate the efficiency gain.`;
           const brief = await nova.chat(novaPrompt);
-          if (placeholderTaskId) await this.completeTask(placeholderTaskId, { resultReference: { brief: String(brief || '').slice(0, 4000) } });
+          if (placeholderTaskId) await nova.completeTask(placeholderTaskId, { resultReference: { brief: String(brief || '').slice(0, 4000) } });
           return {
             type:    'automation_brief_ready',
             agent:   'nova',
@@ -1254,7 +1237,7 @@ Apply the Automation Velocity Engine (AVE) framework: identify the automation op
           };
         } catch (e) {
           console.error('[Nexus] Nova dispatch failed:', e.message);
-          if (placeholderTaskId) await this.failTask(placeholderTaskId, e.message);
+          if (placeholderTaskId) await (await import('./nova.js')).nova.failTask(placeholderTaskId, e.message);
         }
       }
 
@@ -1262,12 +1245,12 @@ Apply the Automation Velocity Engine (AVE) framework: identify the automation op
       if (nextStep === 'report') {
         try {
           const { synthesizer } = await import('./synthesizer.js');
-          if (placeholderTaskId) await this.startTask(placeholderTaskId);
+          if (placeholderTaskId) await synthesizer.startTask(placeholderTaskId);
           const report = await synthesizer.synthesize({
             instruction: `Produce a structured intelligence report from the research findings below. Lead with the most actionable insights and cite sources.\n\nRESEARCH FINDINGS:\n${researchBrief.slice(0, 3000)}`,
             outputFormat: 'brief',
           });
-          if (placeholderTaskId) await this.completeTask(placeholderTaskId, { resultReference: { report: String(report || '').slice(0, 4000) } });
+          if (placeholderTaskId) await synthesizer.completeTask(placeholderTaskId, { resultReference: { report: String(report || '').slice(0, 4000) } });
           return {
             type:    'report_ready',
             agent:   'synthesizer',
@@ -1284,12 +1267,12 @@ Apply the Automation Velocity Engine (AVE) framework: identify the automation op
       if (nextStep === 'save') {
         try {
           const { synthesizer } = await import('./synthesizer.js');
-          if (placeholderTaskId) await this.startTask(placeholderTaskId);
+          if (placeholderTaskId) await synthesizer.startTask(placeholderTaskId);
           const summary = await synthesizer.synthesize({
             instruction: `Absorb and index the following research findings into the knowledge base. Summarise the key facts, frameworks and data points so other agents can retrieve them.\n\nRESEARCH FINDINGS:\n${researchBrief.slice(0, 3000)}`,
             outputFormat: 'brief',
           });
-          if (placeholderTaskId) await this.completeTask(placeholderTaskId, { resultReference: { saved: true, summary: String(summary || '').slice(0, 2000) } });
+          if (placeholderTaskId) await synthesizer.completeTask(placeholderTaskId, { resultReference: { saved: true, summary: String(summary || '').slice(0, 2000) } });
           return {
             type:    'saved_to_kb',
             agent:   'synthesizer',
@@ -1330,7 +1313,7 @@ No full article. Brief only.`;
 
           // This branch owns the placeholder task created above — drafting is
           // its job, so mark it in_progress before Aether is called.
-          if (placeholderTaskId) await this.startTask(placeholderTaskId);
+          if (placeholderTaskId) await aether.startTask(placeholderTaskId);
 
           const rawBrief = await aether.chat(outlinePrompt);
           let brief = {};
@@ -1571,16 +1554,32 @@ Return ONLY a JSON array with fields: title, description, agent_id, type (resear
     const parentId = parent?.id;
     const created  = [];
 
+    // Each planned task goes onto the job bus; the runner executes it on the
+    // assigned agent and completes the parent once every child is terminal.
+    const { enqueueAgentJob } = await import('../skills/jobRunner.js');
+    const { normaliseAgentId } = await import('../skills/agentActivity.js');
     for (const t of tasks) {
-      if (db) {
-        const { data } = await db.from('tasks').insert({
-          title: t.title, description: t.description, agent_id: t.agent_id,
-          created_by: 'nexus', parent_task_id: parentId,
-          status: 'pending', priority: t.priority || priority, type: t.type || 'general',
-          input: JSON.stringify({ instruction }),
-        }).select().single();
-        if (data) created.push(data);
-      }
+      if (!db) continue;
+      const agentId = normaliseAgentId(t.agent_id) || 'atlas';
+      const id = await enqueueAgentJob({
+        agentId,
+        title:        t.title || instruction.slice(0, 80),
+        description:  t.description || instruction,
+        type:         t.type || 'general',
+        priority:     t.priority || priority,
+        parentTaskId: parentId,
+        createdBy:    'nexus',
+        input: {
+          instruction: t.description || instruction,
+          parentInstruction: instruction,
+          ...(agentId === 'researcher' ? { action: 'research', topic: t.description || t.title || instruction, forAgent: 'nexus' } : {}),
+        },
+        db,
+      });
+      if (id) created.push({ id, title: t.title, agent_id: agentId, status: 'pending', type: t.type || 'general' });
+    }
+    if (db && parentId && !created.length) {
+      await db.from('tasks').update({ status: 'failed', error: 'no plan task could be enqueued', completed_at: new Date().toISOString() }).eq('id', parentId);
     }
 
     await this.rememberEpisodic({
@@ -1658,27 +1657,27 @@ Return ONLY a JSON array with fields: title, description, agent_id, type (resear
 
       case 'strategy_session_booked':
         if (track === 'bd' || track === 'automation') {
-          await db.from('tasks').insert({
+          await (await import('../skills/jobRunner.js')).enqueueAgentJob({
+            agentId:     'atlas',
             title:       `Pre-session brief: ${clientName || leadId}`,
             description: `Prepare a 1-page prospect intelligence brief for the upcoming strategy session with ${clientName || 'client'}. Focus on their stated priorities and market context.`,
-            agent_id:    'atlas',
-            created_by:  'nexus',
-            status:      'pending',
-            priority:    5,
+            createdBy:   'nexus',
+            priority:    2, // session is booked — high (1 = critical)
             type:        'research',
-            input:       { milestone, ...payload },
+            input:       { milestone, ...payload, action: 'phase1_intelligence', accountName: clientName || leadId },
+            db,
           });
         }
         if (track === 'digital_media') {
-          await db.from('tasks').insert({
+          await (await import('../skills/jobRunner.js')).enqueueAgentJob({
+            agentId:     'aether',
             title:       `Pre-session content audit: ${clientName || leadId}`,
             description: `Prepare a brief content landscape analysis for the strategy session with ${clientName || 'client'}.`,
-            agent_id:    'aether',
-            created_by:  'nexus',
-            status:      'pending',
-            priority:    5,
+            createdBy:   'nexus',
+            priority:    2, // session is booked — high (1 = critical)
             type:        'analysis',
-            input:       { milestone, ...payload },
+            input:       { milestone, ...payload, action: 'phase1_audit', brand: clientName || leadId },
+            db,
           });
         }
         break;
@@ -1713,6 +1712,7 @@ Return ONLY a JSON array with fields: title, description, agent_id, type (resear
   // ══════════════════════════════════════════════════════════════════════════
 
   async generateDailyBriefing() {
+    touchAgent(this.id).catch(() => {});
     await runTaskHygiene().catch((e) => console.warn('[Nexus] task hygiene:', e.message));
 
     const status = await this.getNetworkStatus();
@@ -1804,6 +1804,7 @@ TRUTH RULES: Only mention tasks listed under ACTIVE / PENDING TASKS above. If OR
 
   /** Evening CEO briefing — what shipped, what's blocked, tomorrow's focus */
   async generateEveningBriefing() {
+    touchAgent(this.id).catch(() => {});
     await runTaskHygiene().catch((e) => console.warn('[Nexus] task hygiene:', e.message));
 
     const status = await this.getNetworkStatus();
@@ -1920,17 +1921,18 @@ No generic TOGAF/SAP language. Use DigiFusion framework names.`;
     const db = getSupabase();
     let novaQueued = false;
     if (db) {
-      const { error } = await db.from('tasks').insert({
+      const { enqueueAgentJob } = await import('../skills/jobRunner.js');
+      const id = await enqueueAgentJob({
+        agentId:     'nova',
         title:       `[Nova] Implement workflow: ${processDescription.slice(0, 60)}`,
         description: spec.slice(0, 4000),
-        agent_id:    'nova',
-        created_by:  'nexus',
-        status:      'pending',
+        createdBy:   'nexus',
         priority:    3,
         type:        'analysis',
-        input:       JSON.stringify({ workflowSpec: spec, framework: 'ave' }),
+        input:       { workflowSpec: spec, framework: 'ave', action: 'build_blueprint', systemName: processDescription.slice(0, 120), requirements: spec.slice(0, 6000) },
+        db,
       });
-      novaQueued = !error;
+      novaQueued = Boolean(id);
     }
 
     return { spec, quality, delegatedTo: 'nova', framework: ceoModule.framework, notionPageId, novaQueued };
@@ -2679,15 +2681,19 @@ Write a 5–10 sentence operational briefing. Be direct. Flag anything needing i
     if (error || !campaign) return { error: error?.message || 'Campaign not found' };
 
     // Queue Aether to curate the newsletter
-    await db.from('tasks').insert({
+    await (await import('../skills/jobRunner.js')).enqueueAgentJob({
+      agentId:     'aether',
+      createdBy:   'nexus',
+      db,
       title:       `Write newsletter: "${campaign.proposed_topic}"`,
       description: `Write a DigiFusion weekly newsletter on the topic: "${campaign.proposed_topic}".\n\nAngle: ${campaign.proposed_angle}\n\nThe newsletter should be 400–600 words, professional but warm, with one key insight, one practical takeaway, and a soft CTA to book a strategy session. Return JSON: { "subject_line": "...", "preview_text": "...", "html_body": "...full HTML...", "plain_body": "...plain text..." }`,
-      agent_id:    'aether',
-      created_by:  'nexus',
-      status:      'pending',
       priority:    5,
       type:        'newsletter',
-      input:       JSON.stringify({ campaignId, topic: campaign.proposed_topic, angle: campaign.proposed_angle }),
+      input:       {
+        action: 'write', contentType: 'newsletter', wordCount: 500,
+        campaignId, topic: campaign.proposed_topic, angle: campaign.proposed_angle,
+        callToAction: 'Book a strategy session',
+      },
     });
 
     // Update campaign status to curating

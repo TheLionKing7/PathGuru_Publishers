@@ -155,6 +155,7 @@ export class Researcher extends AgentBase {
    * @returns {object} { brief, sources, coverStats, gaps, mergedWithKB }
    */
   async research({ topic, forAgent = 'nexus', context = '', focusAreas = [], depth = 'standard', mergeWithKB = true, strict = false }) {
+    import('../skills/agentActivity.js').then(({ touchAgent }) => touchAgent(this.id)).catch(() => {});
     console.log(`[Researcher] Starting ${depth} research: "${topic.slice(0, 120)}" for ${forAgent}`);
     this._logKeyStatus();
 
