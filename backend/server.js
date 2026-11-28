@@ -3543,6 +3543,29 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // GET /api/cron/commission-retry — retry content commissions whose draft failed
+  if (req.method === 'GET' && path === '/api/cron/commission-retry') {
+    if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
+    try {
+      const { retryFailedCommissionDrafts } = await import('./skills/contentCommissionPipeline.js');
+      json(res, await retryFailedCommissionDrafts());
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // POST /api/inbound/:id/redraft — re-run classify/draft for a stuck inbound email (operator).
+  // Never sends: the draft lands in the normal Slack approval gate.
+  {
+    const m = req.method === 'POST' && path.match(/^\/api\/inbound\/([0-9a-f-]{36})\/redraft$/i);
+    if (m) {
+      try {
+        const r = await AGENTS.nexus.redraftInboundMessage(m[1]);
+        r.ok === false ? err(res, r.error, 409) : json(res, r);
+      } catch (e) { err(res, e.message, 500); }
+      return;
+    }
+  }
+
   // GET /api/agents/nexus/campaigns — list orchestration campaigns + steps
   if (req.method === 'GET' && path === '/api/agents/nexus/campaigns') {
     try {
@@ -4970,6 +4993,13 @@ async function startup() {
       await AGENTS.nexus.processOrchestrationCampaigns();
     } catch (e) { console.warn('[Nexus Campaign] step processor error:', e.message); }
   }, 15 * 60 * 1000);
+  // Content commissions whose draft failed (e.g. a 429) retry on backoff — every 10 min
+  setInterval(async () => {
+    try {
+      const { retryFailedCommissionDrafts } = await import('./skills/contentCommissionPipeline.js');
+      await retryFailedCommissionDrafts();
+    } catch (e) { console.warn('[ContentCommission] retry sweep error:', e.message); }
+  }, 10 * 60 * 1000);
   // Task hygiene — cancel stale work, dedupe research, reconcile ghost completions
   setInterval(async () => {
     try {

@@ -17,6 +17,64 @@ import { scoreResearchBrief } from './researchQualityGate.js';
 import { transitionContentCommission } from './contentCommission.js';
 import { generateAndPublishBlogPost } from '../blogPublisher.js';
 import { getResearchDeliverable } from '../lib/researchDeliverables.js';
+import { computeBackoffMs, isRateLimitError } from './retryPolicy.js';
+
+/** Draft attempts before a commission stops retrying and waits for a human. */
+export const MAX_DRAFT_ATTEMPTS = 5;
+
+/**
+ * A failed draft is a real, retryable state — never draft_review (which means
+ * "a draft exists and an approval is waiting"). Schedules the next attempt with
+ * exponential backoff; after MAX_DRAFT_ATTEMPTS it stops (next_attempt_at null)
+ * and alerts ops.
+ */
+export async function markDraftFailed(commission, reason, db, { err = null, nowMs = Date.now() } = {}) {
+  const attempts = (commission.draft_attempts || 0) + 1;
+  const exhausted = attempts >= MAX_DRAFT_ATTEMPTS;
+  const delay = computeBackoffMs(attempts, {
+    baseMs: 10 * 60_000, capMs: 6 * 60 * 60_000,
+    retryAfterMs: err && isRateLimitError(err) ? (err.retryAfterMs ?? 15 * 60_000) : null,
+  });
+  const nextAt = exhausted ? null : new Date(nowMs + delay).toISOString();
+  await transitionContentCommission({
+    id: commission.id, status: 'draft_failed', mirror: false, db,
+    fields: { draft_attempts: attempts, next_attempt_at: nextAt, last_error: String(reason).slice(0, 1000), close_reason: null },
+  });
+  await threadMessage(commission, exhausted
+    ? `:x: Draft failed ${attempts}× (${reason}). Stopped retrying — needs a human (fix the cause, then retry the commission).`
+    : `:hourglass: Draft failed (attempt ${attempts}/${MAX_DRAFT_ATTEMPTS}): ${reason}. Retrying automatically at ${nextAt}.`);
+  if (exhausted) {
+    try {
+      const { slackChannelFor } = await import('./slackNotify.js');
+      const channel = slackChannelFor('ops');
+      if (channel) await postSlackMessage({ channel, text: `:skull: *Content commission draft dead-lettered* — "${(commission.angle || commission.id).slice(0, 80)}" after ${attempts} attempts: ${String(reason).slice(0, 300)}` });
+    } catch (e) { console.warn('[ContentCommission] ops alert failed:', e.message); }
+  }
+  return { attempts, exhausted, nextAttemptAt: nextAt };
+}
+
+/** Requeue commissions whose draft retry is due: draft_failed → drafting → run. */
+export async function retryFailedCommissionDrafts({ db = getSupabase(), limit = 2, now = new Date() } = {}) {
+  if (!db) return { retried: 0 };
+  const { data: due, error } = await db.from('content_commission')
+    .select('id')
+    .eq('status', 'draft_failed')
+    .lte('next_attempt_at', now.toISOString())
+    .order('next_attempt_at', { ascending: true })
+    .limit(limit);
+  if (error) { console.warn('[ContentCommission] retry query failed:', error.message); return { retried: 0, error: error.message }; }
+  const results = [];
+  for (const { id } of due || []) {
+    // Conditional move so two workers cannot both pick the same commission.
+    const { data: moved } = await db.from('content_commission')
+      .update({ status: 'drafting', next_attempt_at: null })
+      .eq('id', id).eq('status', 'draft_failed')
+      .select('id');
+    if (!moved?.length) continue;
+    results.push({ id, ...(await runContentCommission({ id, db })) });
+  }
+  return { retried: results.length, results };
+}
 
 function safeJson(value) {
   if (value == null) return {};
@@ -214,14 +272,12 @@ async function draftStage(commission, db) {
       bossCaveats: ['Cite only what the research brief sourced — no invented statistics or URLs.'],
     });
   } catch (e) {
-    await transitionContentCommission({ id: commission.id, status: 'draft_review', mirror: false, fields: { close_reason: `draft failed: ${e.message}` }, db });
-    await threadMessage(commission, `:x: Draft failed: ${e.message}`);
+    await markDraftFailed(commission, `draft failed: ${e.message}`, db, { err: e });
     return;
   }
 
   if (!draft || String(draft).trim().length < 100) {
-    await transitionContentCommission({ id: commission.id, status: 'draft_review', mirror: false, fields: { close_reason: 'draft came back empty' }, db });
-    await threadMessage(commission, ':x: Draft came back empty — needs a human.');
+    await markDraftFailed(commission, 'draft came back empty', db);
     return;
   }
 
@@ -261,10 +317,15 @@ async function draftStage(commission, db) {
     console.warn('[ContentCommission] approval request failed:', e.message);
   }
 
-  await transitionContentCommission({ id: commission.id, status: 'draft_review', mirror: false, db });
-  await threadMessage(commission, approvalId
-    ? `:pushpin: Approval requested (\`${String(approvalId).slice(0, 8)}\`) — Approve to publish, Reject to abandon.`
-    : ':warning: Approval request could not be created — draft is in the thread above.');
+  // draft_review only when an approval actually exists — otherwise the
+  // commission would sit in "waiting for Tosin" with nothing to approve.
+  if (!approvalId) {
+    await markDraftFailed(commission, 'approval request could not be created', db);
+    return;
+  }
+
+  await transitionContentCommission({ id: commission.id, status: 'draft_review', mirror: false, fields: { draft_attempts: 0, next_attempt_at: null, last_error: null }, db });
+  await threadMessage(commission, `:pushpin: Approval requested (\`${String(approvalId).slice(0, 8)}\`) — Approve to publish, Reject to abandon.`);
 }
 
 /**

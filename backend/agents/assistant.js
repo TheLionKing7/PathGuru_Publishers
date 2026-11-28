@@ -694,10 +694,17 @@ If their answer reveals something significant (a constraint, an opportunity, a r
       };
 
       if (leadState.leadId) {
-        const { data } = await db.from('leads').update(leadData).eq('id', leadState.leadId).select().single();
+        const { data, error } = await db.from('leads').update(leadData).eq('id', leadState.leadId).select().single();
+        if (error) console.error('[Assistant] Intake lead update error:', error.message);
         leadRecord = data;
       } else {
-        const { data } = await db.from('leads').insert(leadData).select().single();
+        const { data, error } = await db.from('leads').insert(leadData).select().single();
+        // This insert failed silently for months (missing track/intake_data
+        // columns) — 0 leads were ever saved. Never swallow it again.
+        if (error) {
+          console.error('[Assistant] Intake lead insert error:', error.message);
+          this.notify('Lead save failed', `Aria could not save an intake lead (${leadState.email || leadState.company || 'unknown'}): ${error.message}`, 'warning', 'dashboard', null).catch(() => {});
+        }
         leadRecord = data;
         if (data?.id) leadState.leadId = data.id;
       }

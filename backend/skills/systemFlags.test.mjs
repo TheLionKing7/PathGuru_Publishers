@@ -39,6 +39,7 @@ function makeFlagDb(initialFlag = false) {
           return query;
         },
         lt() { return query; },
+        or() { return query; },
         order() { return query; },
         update() { return query; },
         in: async () => ({ data: [], error: null }),
