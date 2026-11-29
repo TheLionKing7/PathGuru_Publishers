@@ -61,14 +61,18 @@ function makeDb({ drafts = [], sendLog = [] } = {}) {
             eq(k, v) {
               return {
                 gte(k2, v2) {
-                  return Promise.resolve({
+                  const run = (extra = () => true) => Promise.resolve({
                     data: table === 'outbound_send_log'
                       ? state.sendLog
-                          .filter((r) => r[k] === v && r[k2] >= v2)
+                          .filter((r) => r[k] === v && r[k2] >= v2 && extra(r))
                           .map((r) => ({ id: r.id }))
                       : [],
                     error: null,
                   });
+                  const p = run();
+                  // .not(col, 'is', null) — the reply hand-out's repliesOnly filter
+                  p.not = (col) => run((r) => r[col] != null);
+                  return p;
                 },
                 maybeSingle() {
                   if (table === 'system_flag') {
@@ -142,11 +146,21 @@ console.log('— cross-run: a recorded send blocks the next hand-out —');
 {
   const db = makeDb({
     drafts: [{ id: 'd3', from_addr: 'prospect@example.com' }],
-    sendLog: [{ to_addr: 'prospect@example.com' }],
+    sendLog: [{ to_addr: 'prospect@example.com', inbound_message_id: 'prev-reply' }],
   });
   const { result } = await captureOutput(() => listApprovedDrafts(db));
   t('blocked by prior 24h send', result.drafts.length === 0 && result.blocked === 1);
   t('marked send_blocked', db.state.blocked.some((b) => b.id === 'd3'));
+}
+
+console.log('— a cold Marketer send does not block the reply to it —');
+{
+  const db = makeDb({
+    drafts: [{ id: 'd4', from_addr: 'info@prospect.ng' }],
+    sendLog: [{ to_addr: 'info@prospect.ng', inbound_message_id: null }],
+  });
+  const { result } = await captureOutput(() => listApprovedDrafts(db));
+  t('booking follow-up handed out despite same-day outreach', result.drafts.length === 1 && result.blocked === 0);
 }
 
 console.log('— blocked send raises a Slack notice (never silent) —');

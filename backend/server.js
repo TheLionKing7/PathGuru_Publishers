@@ -2917,6 +2917,11 @@ const server = createServer(async (req, res) => {
         authorization: req.headers['authorization'],
       })) { err(res, 'Unauthorized', 401); return; }
 
+      // EMAIL_TRANSPORT=zoho: the backend sends approved drafts itself, so Make
+      // gets an empty list and can never send the same draft a second time.
+      const { emailTransport } = await import('./skills/emailTransport.js');
+      if (emailTransport() === 'zoho') { json(res, { drafts: [], transport: 'zoho' }); return; }
+
       const { drafts, error } = await listApprovedDrafts();
       if (error) { err(res, error, 500); return; }
       json(res, {
@@ -3016,6 +3021,8 @@ const server = createServer(async (req, res) => {
       const summary = await drainWebhookQueue();
       // The Worker's 5-minute wake is also the job bus safety net.
       import('./skills/jobRunner.js').then((m) => m.tickOnce()).catch((e) => console.warn('[JobRunner] drain tick:', e.message));
+      // …and the mail safety net: Zoho inbox poll + approved-reply sends.
+      import('./skills/emailTransport.js').then((m) => m.runMailTick()).catch((e) => console.warn('[EmailTransport] drain tick:', e.message));
       json(res, summary);
     } catch (e) {
       console.error('[Queue] drain error:', e.message);
@@ -3658,6 +3665,25 @@ const server = createServer(async (req, res) => {
     try {
       const { runSendTick } = await import('./skills/marketer/marketer.js');
       json(res, await runSendTick());
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // GET /api/cron/mail-tick — Zoho inbox poll + send approved replies (no-op in make mode)
+  if (req.method === 'GET' && path === '/api/cron/mail-tick') {
+    if (!verifyCronAuth(req, url)) { cronAuthFail(res, err); return; }
+    try {
+      const { runMailTick } = await import('./skills/emailTransport.js');
+      json(res, await runMailTick());
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // GET /api/email/transport — which way mail flows + inbox poll health (operator)
+  if (req.method === 'GET' && path === '/api/email/transport') {
+    try {
+      const { getEmailTransportStatus } = await import('./skills/emailTransport.js');
+      json(res, await getEmailTransportStatus());
     } catch (e) { err(res, e.message, 500); }
     return;
   }
@@ -5156,6 +5182,21 @@ async function startup() {
       if (!r.skipped) console.log('[NexusSignals]', JSON.stringify({ ok: r.ok, commissionId: r.commissionId, query: r.query, error: r.error }));
     } catch (e) { console.warn('[NexusSignals] error:', e.message); }
   }, 60 * 60 * 1000);
+  // Email transport — Zoho inbox poll + approved-reply sender, every 2 minutes
+  // (also on every Worker drain). Both halves no-op when their flag says make.
+  setInterval(async () => {
+    try {
+      const { runMailTick } = await import('./skills/emailTransport.js');
+      const r = await runMailTick();
+      if (r.inbound?.queued || r.inbound?.error || r.outbound?.sent || r.outbound?.errors?.length) {
+        console.log('[EmailTransport] tick', JSON.stringify({ queued: r.inbound?.queued, inErr: r.inbound?.error, sent: r.outbound?.sent, retrying: r.outbound?.retrying, failed: r.outbound?.failed }));
+      }
+    } catch (e) { console.warn('[EmailTransport] tick error:', e.message); }
+  }, 2 * 60 * 1000);
+  import('./skills/emailTransport.js').then((m) => {
+    const t = m.emailTransport(); const i = m.inboundSource();
+    console.log(`[EmailTransport] outbound=${t} inbound=${i}`);
+  }).catch(() => {});
   // Marketer v1 — only when MARKETER_ENABLED=1. The daily run is enqueued on the
   // job bus at MARKETER_RUN_UTC_HOUR (default 05:00 UTC = 06:00 WAT, so drafts are
   // waiting for the 08:00 WAT briefing); the sender checks every 10 minutes and

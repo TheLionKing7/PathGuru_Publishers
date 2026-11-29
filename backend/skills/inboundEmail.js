@@ -190,6 +190,16 @@ export async function listApprovedDrafts(db = getSupabase()) {
   for (const row of (parked.data || [])) {
     console.log(`[Outbound] send_failed: inbound_message ${row.id} (3 unconfirmed sends)`);
   }
+  if ((parked.data || []).length) {
+    // Dead letter: never silent. Best effort — a failed notice must not stop the hand-out.
+    try {
+      const { postSlackMessage, slackChannelFor } = await import('./slackNotify.js');
+      const channel = slackChannelFor('ops');
+      if (channel) {
+        await postSlackMessage({ channel, text: `:rotating_light: *Reply dead-lettered* — ${parked.data.length} approved draft(s) went unconfirmed after 3 send attempts (${parked.data.map((r) => String(r.id).slice(0, 8)).join(', ')}). Status is now send_failed.` });
+      }
+    } catch (e) { console.warn('[Outbound] dead-letter notice failed:', e.message); }
+  }
 
   // Atomic claim — one UPDATE ... RETURNING. A second caller arriving before the
   // confirmation (or before the 10-minute claim window lapses) gets nothing.
@@ -215,7 +225,9 @@ export async function listApprovedDrafts(db = getSupabase()) {
 
     let recent;
     try {
-      recent = await countRecipientSends(db, toAddr);
+      // Replies only: a cold Marketer email earlier today must not block our
+      // answer to the reply it produced (e.g. the booking follow-up).
+      recent = await countRecipientSends(db, toAddr, Date.now(), { repliesOnly: true });
     } catch (e) {
       // Fail closed — a hard cap you cannot verify must refuse the send.
       console.warn('[Outbound] rate-cap check failed, refusing send:', e.message);
@@ -238,8 +250,7 @@ export async function listApprovedDrafts(db = getSupabase()) {
 }
 
 /** Mark an approved draft as sent, recording the provider's message id. */
-export async function markInboundSent(id, providerMessageId) {
-  const db = getSupabase();
+export async function markInboundSent(id, providerMessageId, db = getSupabase()) {
   if (!db) return { error: 'Supabase not configured' };
 
   const { data, error } = await db.from('inbound_message')
