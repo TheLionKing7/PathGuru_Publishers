@@ -28,19 +28,70 @@ function headers() {
   };
 }
 
-async function notionFetch(path, method = 'GET', body = null) {
+// ── Failure accounting ─────────────────────────────────────────────────────
+// Every Notion call goes through notionFetch, so this is the one place that
+// counts failures. Callers still get null back (a Notion outage must never kill
+// a task), but the failure is logged with a [Notion] prefix and counted here so
+// Pulse can alert instead of the error vanishing silently.
+const FAILURE_WINDOW_MS = 24 * 60 * 60 * 1000;
+const _stats = { calls: 0, failures: [], lastError: null, lastErrorAt: null, lastOkAt: null };
+
+function recordFailure(message) {
+  const now = Date.now();
+  _stats.failures.push(now);
+  while (_stats.failures.length && now - _stats.failures[0] > FAILURE_WINDOW_MS) _stats.failures.shift();
+  _stats.lastError = String(message || '').slice(0, 300);
+  _stats.lastErrorAt = new Date(now).toISOString();
+}
+
+/** Snapshot of Notion call health since boot (failures counted over 24 h). */
+export function getNotionClientStats() {
+  const now = Date.now();
+  const failures24h = _stats.failures.filter((t) => now - t <= FAILURE_WINDOW_MS).length;
+  return { calls: _stats.calls, failures24h, lastError: _stats.lastError, lastErrorAt: _stats.lastErrorAt, lastOkAt: _stats.lastOkAt };
+}
+
+/** Test hook. */
+export function _resetNotionClientStats() {
+  _stats.calls = 0; _stats.failures = []; _stats.lastError = null; _stats.lastErrorAt = null; _stats.lastOkAt = null;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export async function notionFetch(path, method = 'GET', body = null, { fetchImpl = fetch, retries = 2 } = {}) {
   const opts = {
     method,
     headers: headers(),
   };
   if (body) opts.body = JSON.stringify(body);
 
-  const res = await fetch(`${BASE_URL}${path}`, opts);
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`Notion API ${res.status}: ${text.slice(0, 200)}`);
+  for (let attempt = 0; ; attempt++) {
+    _stats.calls++;
+    let res;
+    try {
+      res = await fetchImpl(`${BASE_URL}${path}`, opts);
+    } catch (e) {
+      recordFailure(e.message);
+      console.error(`[Notion] ${method} ${path} network error: ${e.message}`);
+      throw e;
+    }
+    // Rate limited or a transient 5xx: honour Retry-After, then retry (bounded).
+    if ((res.status === 429 || res.status >= 500) && attempt < retries) {
+      const ra = parseFloat(res.headers?.get?.('retry-after') || '');
+      await sleep(Number.isFinite(ra) ? Math.min(ra * 1000, 30_000) : 1000 * (attempt + 1));
+      continue;
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      const err = new Error(`Notion API ${res.status}: ${text.slice(0, 200)}`);
+      err.status = res.status;
+      recordFailure(err.message);
+      console.error(`[Notion] ${method} ${path} failed: ${err.message}`);
+      throw err;
+    }
+    _stats.lastOkAt = new Date().toISOString();
+    return res.json();
   }
-  return res.json();
 }
 
 // ── Property builders ──────────────────────────────────────────────────────
@@ -51,10 +102,13 @@ function select(name)        { return { select: { name: String(name || 'Unknown'
 function multiSelect(names)  { return { multi_select: (names || []).map(n => ({ name: String(n) })) }; }
 function number(val)         { return { number: typeof val === 'number' ? val : null }; }
 function date(d)             { return { date: { start: d ? new Date(d).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10) } }; }
+function dateTime(d)         { return d ? { date: { start: new Date(d).toISOString() } } : { date: null }; }
 function checkbox(val)       { return { checkbox: Boolean(val) }; }
 function url(href)           { return { url: href || null }; }
 function email(addr)         { return { email: addr || null }; }
 function phone(num)          { return { phone_number: num || null }; }
+
+export const props = { title, richText, select, multiSelect, number, date, dateTime, checkbox, url, email, phone };
 
 // ── Page content helpers ───────────────────────────────────────────────────
 
@@ -114,6 +168,20 @@ function isConfigured() {
   return Boolean(process.env.NOTION_API_KEY);
 }
 
+const CLIENT_STATUS = {
+  discovery: 'Discovery', intake_complete: 'Intake Complete', 'intake complete': 'Intake Complete',
+  strategy_session_booked: 'Strategy Session Booked', 'session booked': 'Strategy Session Booked',
+  'strategy session booked': 'Strategy Session Booked', active: 'Active', renewed: 'Active',
+  on_hold: 'On Hold', 'on hold': 'On Hold', evaluation_triggered: 'Completed', 'evaluation triggered': 'Completed',
+  evaluation_complete: 'Completed', 'evaluation complete': 'Completed', completed: 'Completed', churned: 'Churned',
+};
+
+/** Map a lifecycle milestone or label onto the Client Pipeline "Status" options. */
+export function toClientStatus(value) {
+  const key = String(value || '').trim().toLowerCase();
+  return CLIENT_STATUS[key] || CLIENT_STATUS[key.replace(/\s+/g, '_')] || 'Discovery';
+}
+
 // ══════════════════════════════════════════════════════════════════════════
 // PUBLIC API
 // ══════════════════════════════════════════════════════════════════════════
@@ -157,7 +225,7 @@ export const notion = {
    * @param {string} p.sessionId
    * @returns {string|null} — Notion page ID of the created record
    */
-  async createLead({ name, email, company, track, score, status, challenge, sourceUrl, intake = {}, sessionId } = {}) {
+  async createLead({ name, email, company, track, score, status, challenge, sourceUrl, intake = {}, sessionId, leadId } = {}) {
     if (!isConfigured() || !process.env.NOTION_LEADS_DB_ID) return null;
 
     const trackLabel = { bd: 'Business Development', automation: 'AI Automation & SaaS', digital_media: 'Digital Media', general: 'General Enquiry' }[track] || 'General Enquiry';
@@ -181,23 +249,31 @@ export const notion = {
 
     const trackProp = { BD: 'Business Development', automation: 'AI Automation & SaaS', digital_media: 'Digital Media', general: 'General Enquiry' }[track] || 'General Enquiry';
 
+    // Email is an email-type property: an empty value must be { email: null }.
+    // Sending rich_text here made Notion reject every lead without an email.
+    const properties = {
+      'Name':             title(pageTitle),
+      'Company':          richText(company || ''),
+      'Email':            { email: email || null },
+      'Track':            select(trackLabel),
+      'Score':            number(score || 0),
+      'Status':           select(status || 'cold'),
+      'Source URL':       richText(sourceUrl || ''),
+      'Intake Submitted': checkbox(Object.keys(intake || {}).length > 0),
+      'Date':             date(new Date()),
+    };
+    if (leadId) properties['Supabase ID'] = richText(String(leadId));
+
     try {
-      const page = await notionFetch('/pages', 'POST', {
-        parent: { database_id: process.env.NOTION_LEADS_DB_ID },
-        properties: {
-          'Name':       title(pageTitle),
-          'Company':    richText(company || ''),
-          'Email':      email ? { email: email } : richText(''),
-          'Track':      select(trackLabel),
-          'Score':      number(score || 0),
-          'Status':     select(status || 'cold'),
-          'Source URL': richText(sourceUrl || ''),
-          'Date':       date(new Date()),
-        },
+      const pageId = await this.upsertPage({
+        databaseId: process.env.NOTION_LEADS_DB_ID,
+        supabaseId: leadId ? String(leadId) : null,
+        properties,
         children,
+        updateOmit: ['Date'],
       });
-      console.log(`[Notion] Lead created: ${page.id} — ${pageTitle}`);
-      return page.id;
+      console.log(`[Notion] Lead upserted: ${pageId} — ${pageTitle}`);
+      return pageId;
     } catch (e) {
       console.error('[Notion] createLead error:', e.message);
       return null;
@@ -242,20 +318,27 @@ export const notion = {
     ];
 
     try {
-      const page = await notionFetch('/pages', 'POST', {
-        parent: { database_id: process.env.NOTION_EVALUATIONS_DB_ID },
+      // The live column is "Case Study Permission" — writing "Case Study" made
+      // Notion reject every evaluation (0 rows ever landed).
+      const evalDate = new Date(deploymentDate || Date.now()).toISOString().slice(0, 10);
+      const supabaseId = `eval:${clientId || clientName || 'unknown'}:${evalDate}`;
+      const pageId = await this.upsertPage({
+        databaseId: process.env.NOTION_EVALUATIONS_DB_ID,
+        supabaseId,
         properties: {
-          'Name':          title(pageTitle),
-          'Client':        richText(clientName || ''),
-          'Track':         select(trackLabel),
-          'NPS':           number(nps ?? null),
-          'Case Study':    checkbox(caseStudyPermission || false),
-          'Date':          date(deploymentDate || new Date()),
+          'Name':                  title(pageTitle),
+          'Client':                richText(clientName || ''),
+          'Track':                 select(trackLabel || 'Unknown'),
+          'NPS':                   number(nps ?? null),
+          'Case Study Permission': checkbox(caseStudyPermission || false),
+          'Date':                  date(deploymentDate || new Date()),
+          'Supabase ID':           richText(supabaseId),
         },
+        createOnly: { 'Status': select('Pending') },  // Tosin owns the review status
         children,
       });
-      console.log(`[Notion] Evaluation created: ${page.id} — ${pageTitle}`);
-      return page.id;
+      console.log(`[Notion] Evaluation upserted: ${pageId} — ${pageTitle}`);
+      return pageId;
     } catch (e) {
       console.error('[Notion] createEvaluation error:', e.message);
       return null;
@@ -354,31 +437,139 @@ export const notion = {
    * Create a client project record in Notion when intake is complete and
    * the lead has been passed to a specialist agent.
    */
-  async createClientProject({ clientName, company, track, intakePageId, leadId, assignedAgent, status = 'Discovery' } = {}) {
+  async createClientProject({
+    clientName, company, track, intakePageId, leadId, assignedAgent,
+    status, stage, notes, leadScore, email: clientEmail,
+  } = {}) {
     if (!isConfigured() || !process.env.NOTION_CLIENTS_DB_ID) return null;
 
     const trackLabel = { bd: 'Business Development', automation: 'AI Automation & SaaS', digital_media: 'Digital Media' }[track] || track;
-    const pageTitle = `${company || clientName || 'New Client'} — ${trackLabel}`;
+    const pageTitle = `${company || clientName || 'New Client'} — ${trackLabel || 'General'}`;
+    // One row per client: the upsert key is the Supabase lead id when we have it.
+    const supabaseId = leadId ? `lead:${leadId}` : null;
+    const statusLabel = toClientStatus(status || stage || 'Discovery');
+
+    const properties = {
+      'Name':           title(pageTitle),
+      'Company':        richText(company || clientName || ''),
+      'Status':         select(statusLabel),
+      'Date':           date(new Date()),
+    };
+    if (trackLabel) properties['Track'] = select(trackLabel);
+    if (assignedAgent) properties['Assigned Agent'] = select(assignedAgent);
+    if (typeof leadScore === 'number') properties['Lead Score'] = number(leadScore);
+    if (notes) properties['Notes'] = richText(notes);
+    if (clientEmail) properties['Email'] = { email: clientEmail };
+    if (leadId) {
+      properties['Lead ID'] = richText(String(leadId));
+      properties['Supabase ID'] = richText(supabaseId);
+    }
 
     try {
-      const page = await notionFetch('/pages', 'POST', {
-        parent: { database_id: process.env.NOTION_CLIENTS_DB_ID },
-        properties: {
-          'Name':           title(pageTitle),
-          'Company':        richText(company || ''),
-          'Track':          select(trackLabel),
-          'Assigned Agent': select(assignedAgent || 'TBD'),
-          'Status':         select(status),
-          'Date':           date(new Date()),
-        },
-        children: intakePageId ? [
-          calloutBlock(`Intake record: ${intakePageId}`, '📋'),
-        ] : [],
+      const pageId = await this.upsertPage({
+        databaseId: process.env.NOTION_CLIENTS_DB_ID,
+        supabaseId,
+        properties,
+        children: intakePageId ? [calloutBlock(`Intake record: ${intakePageId}`, '📋')] : [],
+        // On update keep the original start Date and agent if not supplied.
+        updateOmit: ['Date'],
       });
-      console.log(`[Notion] Client project created: ${page.id} — ${pageTitle}`);
-      return page.id;
+      console.log(`[Notion] Client project upserted: ${pageId} — ${pageTitle} (${statusLabel})`);
+      return pageId;
     } catch (e) {
       console.error('[Notion] createClientProject error:', e.message);
+      return null;
+    }
+  },
+
+  /** Move a client's single pipeline row to a new Status (creates it if missing). */
+  async upsertClientByLead({ leadId, clientName, track, status, notes } = {}) {
+    return this.createClientProject({ leadId, clientName, track, status, notes });
+  },
+
+  // ── UPSERT BY SUPABASE ID ──────────────────────────────────────────────
+
+  /** Find the page in a database whose "Supabase ID" equals key. Throws on API error. */
+  async findPageBySupabaseId(databaseId, key) {
+    if (!isConfigured() || !databaseId || !key) return null;
+    const result = await notionFetch(`/databases/${databaseId}/query`, 'POST', {
+      page_size: 1,
+      filter: { property: 'Supabase ID', rich_text: { equals: String(key) } },
+    });
+    return result.results?.[0]?.id || null;
+  },
+
+  /**
+   * Create or update one row keyed by its "Supabase ID". With a known pageId
+   * (from notion_sync_state) it PATCHes directly; otherwise it looks the key up
+   * first so a record never gets two pages. Throws on API error.
+   */
+  async upsertPage({ databaseId, supabaseId = null, pageId = null, properties, children = [], updateOmit = [], createOnly = {} } = {}) {
+    if (!isConfigured() || !databaseId) return null;
+    let target = pageId;
+    if (!target && supabaseId) target = await this.findPageBySupabaseId(databaseId, supabaseId);
+    if (target) {
+      const patch = { ...properties };
+      for (const k of updateOmit) delete patch[k];
+      try {
+        await notionFetch(`/pages/${target}`, 'PATCH', { properties: patch });
+        return target;
+      } catch (e) {
+        // The remembered page was deleted/archived in Notion: fall through and recreate.
+        if (!(pageId && (e.status === 404 || /archived/i.test(e.message)))) throw e;
+        const found = supabaseId ? await this.findPageBySupabaseId(databaseId, supabaseId) : null;
+        if (found && found !== pageId) {
+          await notionFetch(`/pages/${found}`, 'PATCH', { properties: patch });
+          return found;
+        }
+      }
+    }
+    // createOnly holds human-owned fields (e.g. a review Status) that are only
+    // seeded on create and never overwritten by later syncs.
+    const page = await notionFetch('/pages', 'POST', {
+      parent: { database_id: databaseId },
+      properties: { ...createOnly, ...properties },
+      children: (children || []).slice(0, 100),
+    });
+    return page.id;
+  },
+
+  /**
+   * CEO briefing → one row in the CEO Briefings DB per (period, UTC day).
+   * Falls back to the Task Log when NOTION_BRIEFINGS_DB_ID is not set.
+   */
+  async upsertBriefing({ period = 'manual', slotDate, text = '', metrics = {} } = {}) {
+    if (!isConfigured()) return null;
+    const dbId = process.env.NOTION_BRIEFINGS_DB_ID;
+    const day = slotDate || new Date().toISOString().slice(0, 10);
+    if (!dbId) {
+      return this.logTask({
+        agentId: 'nexus', agentName: 'Nexus (Digital CEO)',
+        taskTitle: `CEO Dashboard — ${period} ${day}`, taskType: 'ceo_dashboard', outcome: 'synced',
+        notes: String(text).slice(0, 1900),
+      });
+    }
+    const supabaseId = period === 'manual' ? `manual:${new Date().toISOString().slice(0, 16)}` : `${period}:${day}`;
+    const properties = {
+      'Name':              title(`${period === 'evening' ? 'Evening' : period === 'morning' ? 'Morning' : 'Manual'} briefing — ${day}`),
+      'Period':            select(period),
+      'Slot Date':         date(day),
+      'Supabase ID':       richText(supabaseId),
+      'Synced At':         dateTime(new Date()),
+    };
+    if (typeof metrics.pendingApprovals === 'number') properties['Pending Approvals'] = number(metrics.pendingApprovals);
+    if (typeof metrics.stuckTasks === 'number') properties['Stuck Tasks'] = number(metrics.stuckTasks);
+    if (typeof metrics.daysSinceBlog === 'number') properties['Days Since Blog'] = number(Math.round(metrics.daysSinceBlog * 10) / 10);
+    if (typeof metrics.contentQueued === 'number') properties['Content Queued'] = number(metrics.contentQueued);
+    try {
+      return await this.upsertPage({
+        databaseId: dbId,
+        supabaseId,
+        properties,
+        children: chunkText(text).map((c) => paragraphBlock(c)),
+      });
+    } catch (e) {
+      console.error('[Notion] upsertBriefing error:', e.message);
       return null;
     }
   },

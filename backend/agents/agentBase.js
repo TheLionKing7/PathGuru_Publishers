@@ -375,7 +375,7 @@ Return ONLY the JSON array, no other text.`;
       taskType,
       outcome,
       notes,
-    }).catch(() => { /* non-critical */ });
+    }).catch((e) => console.warn(`[${this.displayName}] Notion task log failed:`, e.message));
   }
 
   /**

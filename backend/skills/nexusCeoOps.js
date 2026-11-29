@@ -143,13 +143,20 @@ export async function syncNotionCeoDashboard({ period = 'morning', briefingExcer
     `Content queue: ${ops.contentSchedule.queued} queued, ${ops.contentSchedule.pending} pending approval`,
   ].filter(Boolean).join('\n');
 
-  const pageId = await notion.logTask({
-    agentId:   'nexus',
-    agentName: 'Nexus (Digital CEO)',
-    taskTitle: `CEO Dashboard — ${period} ${new Date().toLocaleDateString('en-GB')}`,
-    taskType:  'ceo_dashboard',
-    outcome:   'synced',
-    notes,
+  // One row per briefing in the CEO Briefings DB (keyed period:UTC-day, the
+  // same slot as briefing_run), with the full text in the page body. Falls back
+  // to the Task Log only when NOTION_BRIEFINGS_DB_ID is not set.
+  const text = [briefingExcerpt, '', notes.split('\n').filter((l) => !l.startsWith('Brief:')).join('\n')].join('\n');
+  const pageId = await notion.upsertBriefing({
+    period,
+    slotDate: new Date().toISOString().slice(0, 10),
+    text,
+    metrics: {
+      pendingApprovals: ops.pendingApprovals,
+      stuckTasks:       ops.stuckTasks,
+      daysSinceBlog:    typeof ops.daysSinceLastBlog === 'number' ? ops.daysSinceLastBlog : undefined,
+      contentQueued:    ops.contentSchedule?.queued,
+    },
   }).catch((e) => {
     console.warn('[Nexus CEO] Notion sync failed:', e.message);
     return null;

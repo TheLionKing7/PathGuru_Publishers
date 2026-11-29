@@ -22,7 +22,7 @@ import { touchAgent } from '../skills/agentActivity.js';
 import { AgentBase }      from './agentBase.js';
 import { getSupabase }    from '../supabaseClient.js';
 import { callAiProvider, resolveProvider } from '../aiProviders.js';
-import { notion }         from '../notionClient.js';
+import { notion, toClientStatus } from '../notionClient.js';
 import { sendImmediate }  from '../skills/notifier.js';
 import { isPaused }       from '../skills/systemFlags.js';
 
@@ -1698,11 +1698,14 @@ Return ONLY a JSON array with fields: title, description, agent_id, type (resear
     const { leadId, clientName, track, agentId, data = {} } = payload;
     console.log(`[Nexus] Lifecycle milestone: ${milestone} for ${clientName || leadId}`);
 
-    if (data.notionPageId) {
-      notion.updatePage(data.notionPageId, {
-        'Stage': { select: { name: this._stageLabel(milestone) } },
-        'Last Updated': { date: { start: new Date().toISOString() } },
-      }).catch(() => {});
+    // One Client Pipeline row per client, keyed by the Supabase lead id. The
+    // database has "Status" + "Date" (there is no "Stage" / "Last Updated"
+    // column — writing those made Notion reject every lifecycle update).
+    if (leadId || data.notionPageId) {
+      const notionWrite = leadId
+        ? notion.upsertClientByLead({ leadId, clientName, track, status: milestone })
+        : notion.updatePage(data.notionPageId, { 'Status': { select: { name: toClientStatus(milestone) } } });
+      await Promise.resolve(notionWrite).catch((e) => console.warn('[Nexus] lifecycle Notion sync failed:', e.message));
     }
 
     notion.logTask({
@@ -1712,7 +1715,7 @@ Return ONLY a JSON array with fields: title, description, agent_id, type (resear
       taskType:  'lifecycle_sync',
       outcome:   'complete',
       notes:     `Track: ${track || 'unknown'}. Triggered by: ${agentId || 'system'}`,
-    }).catch(() => {});
+    }).catch((e) => console.warn('[Nexus] lifecycle task log failed:', e.message));
 
     await this.notify(
       `Client milestone: ${milestone.replace(/_/g, ' ')}`,
@@ -1742,15 +1745,15 @@ Return ONLY a JSON array with fields: title, description, agent_id, type (resear
 
     switch (milestone) {
       case 'intake_complete':
-        if (!data.notionPageId) {
-          notion.createClientProject({
-            clientName: clientName || 'New Client',
-            track,
-            stage: 'Intake Complete',
-            leadScore: data.leadScore || 4,
-            notes: `Intake completed via VA. Lead ID: ${leadId}`,
-          }).catch(() => {});
-        }
+        // Upserts by lead id, so this updates the row syncClientLifecycle wrote.
+        await notion.createClientProject({
+          clientName: clientName || 'New Client',
+          leadId,
+          track,
+          status: 'Intake Complete',
+          leadScore: data.leadScore || 4,
+          notes: `Intake completed via VA. Lead ID: ${leadId}`,
+        }).catch((e) => console.warn('[Nexus] intake client upsert failed:', e.message));
         break;
 
       case 'strategy_session_booked':
@@ -1781,12 +1784,13 @@ Return ONLY a JSON array with fields: title, description, agent_id, type (resear
         break;
 
       case 'active':
-        notion.createClientProject({
+        await notion.createClientProject({
           clientName: clientName || 'Active Client',
+          leadId,
           track,
-          stage:      'Active',
+          status:     'Active',
           notes:      `Project activated. Coordinated by Nexus. Lead ID: ${leadId}`,
-        }).catch(() => {});
+        }).catch((e) => console.warn('[Nexus] active client upsert failed:', e.message));
         break;
     }
   }
@@ -2749,6 +2753,11 @@ Write a 5–10 sentence operational briefing. Be direct. Flag anything needing i
         return this.generateEveningBriefing();
       case 'sync_notion_ceo':
         return this.syncCeoNotionDashboard(payload?.period || 'manual');
+      case 'notion_sync': {
+        // Nexus owns the one-way Supabase -> Notion mirror (no AI calls).
+        const { runNotionSync } = await import('../skills/notionSync.js');
+        return runNotionSync();
+      }
       default:
         // Unknown actions are an error, never an implicit orchestration request.
         return { type: 'unknown_action', action, error: `unknown action: ${action}` };

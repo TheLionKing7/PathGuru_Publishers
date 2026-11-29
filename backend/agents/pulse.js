@@ -155,6 +155,19 @@ export class Pulse extends AgentBase {
       this._markAlerted('stuckCritical');
     }
 
+    // ── Notion oversight mirror (Nexus syncs, Pulse watches) ──
+    if (process.env.NOTION_API_KEY && this._shouldAlert('notionSync')) {
+      try {
+        const { checkNotionSyncHealth, alertNotionSync } = await import('../skills/notionSync.js');
+        const health = await checkNotionSyncHealth();
+        if (health.alert) {
+          alerts.push({ title: health.title, body: health.body, severity: 'warning', channel: 'dashboard' });
+          await alertNotionSync(health);
+          this._markAlerted('notionSync');
+        }
+      } catch (e) { console.warn('[Pulse] Notion sync health check failed:', e.message); }
+    }
+
     // ── Write alerts to notifications table ──
     for (const alert of alerts) {
       await this.notify(alert.title, alert.body, alert.severity, alert.channel);
