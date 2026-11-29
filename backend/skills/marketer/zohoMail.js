@@ -7,7 +7,8 @@
  *   ZOHO_CLIENT_ID       Self Client → Client Secret tab
  *   ZOHO_CLIENT_SECRET   Self Client → Client Secret tab
  *   ZOHO_REFRESH_TOKEN   from exchanging a Self Client grant code
- *                        (scopes: ZohoMail.messages.CREATE,ZohoMail.accounts.READ)
+ *                        (scopes: ZohoMail.messages.CREATE,ZohoMail.accounts.READ — plus
+ *                        ZohoMail.messages.READ for the inbox poller, see EMAIL_TRANSPORT.md)
  *   ZOHO_ACCOUNT_ID      numeric Zoho Mail accountId (GET /api/marketer/zoho/accounts)
  *   ZOHO_FROM            enquiries@digitafusion.com
  *   ZOHO_DATA_CENTER     com | eu | in | com.au | jp | ca | sa | uk  (default com)
@@ -84,6 +85,69 @@ export async function listZohoAccounts({ fetchImpl = fetch } = {}) {
     primaryEmail: a.primaryEmailAddress || a.incomingUserName || null,
     sendAddresses: (a.sendMailDetails || []).map((s) => s.fromAddress).filter(Boolean),
   }));
+}
+
+/** Shared JSON call against the mail API. Never throws for HTTP errors. */
+async function zohoCall(pathAndQuery, { method = 'GET', body, fetchImpl = fetch, timeoutMs = 20_000 } = {}) {
+  let token;
+  try { token = await getAccessToken({ fetchImpl }); }
+  catch (e) { return { ok: false, status: 0, error: e.message }; }
+  try {
+    const res = await fetchImpl(`${mailBase()}${pathAndQuery}`, {
+      method,
+      headers: { Authorization: `Zoho-oauthtoken ${token}`, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.status === 401) _token = null;
+    if (!res.ok || (json.status && Number(json.status.code) >= 400)) {
+      const status = res.ok ? Number(json.status.code) : res.status;
+      const code = json.data?.errorCode || json.status?.description || 'error';
+      return { ok: false, status, rateLimited: status === 429, errorCode: json.data?.errorCode || null, error: `Zoho ${method} failed (${status}): ${code}` };
+    }
+    return { ok: true, status: res.status, data: json.data };
+  } catch (e) {
+    return { ok: false, status: 0, error: `Zoho ${method} error: ${e.message}` };
+  }
+}
+
+function accountPath() { return `/accounts/${encodeURIComponent(env('ZOHO_ACCOUNT_ID'))}`; }
+
+/** True when a Zoho failure means "the refresh token lacks this scope". */
+export function isScopeError(r) {
+  return Boolean(r && !r.ok && (/OAUTHSCOPE|SCOPE/i.test(String(r.errorCode || r.error || '')) || r.status === 403));
+}
+
+/**
+ * Reply to a message in the mailbox (keeps the thread: In-Reply-To/References are
+ * set by Zoho). Needs only ZohoMail.messages.CREATE. Same return shape as send.
+ */
+export async function replyZohoMail({ messageId, to, cc = null, subject, html, fetchImpl = fetch }) {
+  if (!isZohoConfigured()) return { ok: false, disabled: true, error: `Zoho not configured: ${zohoMissingVars().join(', ')} unset` };
+  const r = await zohoCall(`${accountPath()}/messages/${encodeURIComponent(String(messageId))}`, {
+    method: 'POST', fetchImpl,
+    body: { fromAddress: env('ZOHO_FROM'), toAddress: to, ...(cc ? { ccAddress: cc } : {}), subject, content: html, mailFormat: 'html', askReceipt: 'no', action: 'reply' },
+  });
+  if (!r.ok) return r;
+  return { ok: true, messageId: r.data?.messageId ? String(r.data.messageId) : null };
+}
+
+/** Newest-first inbox listing (ZohoMail.messages.READ). folderId optional. */
+export async function listZohoMessages({ limit = 50, folderId = env('ZOHO_INBOX_FOLDER_ID') || null, fetchImpl = fetch } = {}) {
+  if (!isZohoConfigured()) return { ok: false, disabled: true, error: 'Zoho not configured' };
+  const qs = new URLSearchParams({ limit: String(Math.min(200, Math.max(1, limit))), sortBy: 'date', sortorder: 'false', includeto: 'true' });
+  if (folderId) qs.set('folderId', String(folderId));
+  const r = await zohoCall(`${accountPath()}/messages/view?${qs}`, { fetchImpl });
+  if (!r.ok) return r;
+  return { ok: true, messages: Array.isArray(r.data) ? r.data : [] };
+}
+
+/** Full HTML body of one message (ZohoMail.messages.READ). */
+export async function getZohoMessageContent({ folderId, messageId, fetchImpl = fetch }) {
+  const r = await zohoCall(`${accountPath()}/folders/${encodeURIComponent(String(folderId))}/messages/${encodeURIComponent(String(messageId))}/content`, { fetchImpl });
+  if (!r.ok) return r;
+  return { ok: true, content: String(r.data?.content || '') };
 }
 
 /**

@@ -45,7 +45,7 @@ All five flags must be `true`.
 | Slack app → Interactivity → Request URL | `https://…workers.dev/webhooks/slack` |
 | Twilio → Sandbox settings → When a message comes in | `https://…workers.dev/webhooks/whatsapp` |
 | Twilio → WhatsApp senders → Status callback URL | `https://webhooks.digitafusion.com/webhooks/whatsapp-status` |
-| Make → Scenario A → HTTP module | `https://…workers.dev/webhooks/inbound-email` |
+| Make → Scenario A → HTTP module (legacy; retire once the Zoho inbox poller runs, see `docs/EMAIL_TRANSPORT.md`) | `https://…workers.dev/webhooks/inbound-email` |
 
 Slack Events API: subscribe to `app_mention`, `message.im`, `message.channels`,
 and (if using private channels) `message.groups`. Grant the matching bot token

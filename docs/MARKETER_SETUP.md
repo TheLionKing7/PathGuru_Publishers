@@ -7,7 +7,7 @@ The Marketer looks for prospects every day and drafts outreach for Tosin to appr
 1. **Find the data centre.** Sign in to Zoho Mail as enquiries@digitafusion.com and look at the address bar. `mail.zoho.com` → `com`, `mail.zoho.eu` → `eu`, `mail.zoho.in` → `in`, `mail.zoho.com.au` → `com.au`, `mail.zoho.jp` → `jp`, `mail.zohocloud.ca` → `ca`, `mail.zoho.sa` → `sa`, `mail.zoho.uk` → `uk`. This is `ZOHO_DATA_CENTER`.
 2. **Create a Self Client.** Open the API console for that data centre, for example https://api-console.zoho.com (or `api-console.zoho.eu`, and so on), signed in as the mailbox owner. Choose **Add Client → Self Client → Create**. On the **Client Secret** tab, copy the **Client ID** (`ZOHO_CLIENT_ID`) and the **Client Secret** (`ZOHO_CLIENT_SECRET`).
 3. **Generate a grant code.** On the **Generate Code** tab:
-   - Scope: `ZohoMail.messages.CREATE,ZohoMail.accounts.READ`
+   - Scope: `ZohoMail.messages.CREATE,ZohoMail.messages.READ,ZohoMail.accounts.READ` (READ lets the backend poll the inbox in place of Make; see `docs/EMAIL_TRANSPORT.md`)
    - Time duration: 10 minutes
    - Description: `DigiFusion Marketer`
 
@@ -48,7 +48,7 @@ The Marketer looks for prospects every day and drafts outreach for Tosin to appr
 - Every outreach send **CCs boroji.hopewell@digitafusion.com** (Zoho `ccAddress`). Override with `MARKETER_CC=someone@digitafusion.com`, or set `MARKETER_CC=none` to turn the CC off.
 - The Slack approval card shows **Signed by** (the persona) and **CC** for every draft.
 - Drafts written before personas existed are re-signed with the prospect's persona when Tosin approves them and again at send time.
-- Reply drafts for marketer prospects (booking follow-ups and answers to questions) use the persona signature. They still go out through the existing Make reply path, which does not add the CC.
+- Reply drafts for marketer prospects (booking follow-ups and answers to questions) use the persona signature. With `EMAIL_TRANSPORT=zoho` (the default once Zoho is configured) they are sent by the backend through Zoho and CC Boroji too; see `docs/EMAIL_TRANSPORT.md`.
 
 ## 3. Turn it on
 

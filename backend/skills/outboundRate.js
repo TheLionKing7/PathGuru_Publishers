@@ -27,12 +27,16 @@ function windowStart(now = Date.now()) {
  * @param {object} db     — Supabase client
  * @param {string} toAddr — canonical (normalised + lowercased) recipient
  */
-export async function countRecipientSends(db, toAddr, now = Date.now()) {
-  const { data, error } = await db
+export async function countRecipientSends(db, toAddr, now = Date.now(), { repliesOnly = false } = {}) {
+  let q = db
     .from('outbound_send_log')
     .select('id')
     .eq('to_addr', toAddr)
     .gte('sent_at', windowStart(now));
+  // repliesOnly: count only replies to inbound mail (inbound_message_id set),
+  // not Marketer cold sends — used by the reply hand-out.
+  if (repliesOnly) q = q.not('inbound_message_id', 'is', null);
+  const { data, error } = await q;
   if (error) throw new Error(error.message);
   return (data || []).length;
 }
