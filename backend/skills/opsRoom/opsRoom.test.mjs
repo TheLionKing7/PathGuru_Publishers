@@ -231,5 +231,30 @@ console.log('— boot summary + mention de-dupe —');
   t('unknown bot id: any tag treated as the bot (old behaviour)', isDuplicateOfMention({ type: 'message', text: '<@UX> hi' }, {}));
 }
 
+console.log('— live-run fixes: prefixes, owners, timeline, prompt, firm context —');
+{
+  const { resolveOwner } = await import('./blueprint.js');
+  t('bold lead-in kept ("*Free-tier path…")', O.stripSpeakerPrefix('*Free-tier path, live in two weeks.* The form', 'nova').startsWith('*Free-tier path'));
+  t('"*Answer:*" lead-in kept', O.stripSpeakerPrefix('*Answer:* do not log', 'atlas') === '*Answer:* do not log');
+  t("speaker's own label stripped", O.stripSpeakerPrefix('*Nova* · Automation & Technology: fields first', 'nova') === 'fields first' && O.stripSpeakerPrefix('Orion: no SKU', 'researcher') === 'no SKU');
+  t('addressing a colleague is not stripped', O.stripSpeakerPrefix('Marketer — bring the ten', 'atlas') === 'Marketer — bring the ten');
+  t('owner strings resolve to staff ids', resolveOwner('researcher (Orion)') === 'researcher' && resolveOwner('Marketer (Client Acquisition)') === 'marketer' && resolveOwner('Orion + Tosin') === 'researcher' && resolveOwner('Tosin') === null);
+  const bp = normaliseBlueprint({
+    tasks: [{ track: 'bizdev', owner: 'researcher (Orion)', title: 'Evidence note' }, { track: 'bizdev', owner: 'Marketer + Tosin', title: 'ICP gate' }],
+    timeline: [{ phase: 'Week 1 — lock', duration: 'week 1', items: ['Orion: source note on competitor gap and unverified budget owner, trigger, and coach details for every single prospect we already hold in the pipeline today'] }],
+  }, { tracks: ['bizdev'], title: 'x' });
+  t("Orion's and the Marketer's tasks keep their owners", bp.tasks[0].owner === 'researcher' && bp.tasks[1].owner === 'marketer');
+  t('timeline: no "(week 1)" echo, no mid-word cut', !/\(week 1\)/.test(bp.timeline[0]) && !/ and c;/.test(bp.timeline[0]));
+  const prompt = O.turnPrompt({ title: 'T', brief_text: 'b', tracks: ['bizdev'], agents: ['atlas', 'marketer'], revision: 0, end_round: 3 }, 'atlas', 2, '[Marketer] x', 'Marketer pipeline: 2 prospects (2 drafted).');
+  t('prompt carries the firm stack + live pipeline, asks for new points, not approval talk', /Aria's intake API/.test(prompt) && /Make is retired/.test(prompt) && /Marketer pipeline: 2 prospects/.test(prompt) && /Do not restate/.test(prompt) && !/need Tosin's approval/.test(prompt));
+  const fdb = makeFakeDb({ marketer_prospect: [
+    { company_name: 'ATLS Realtors', city: 'Lagos', sector: 'real estate', fit_score: 82, status: 'drafted' },
+    { company_name: 'Gone Ltd', city: 'Lagos', sector: 'retail', fit_score: 90, status: 'lost' },
+  ] });
+  const ctx = await O.firmContext(fdb, { tracks: ['bizdev'] });
+  t('firm context lists open prospects by fit, skips lost', /2 prospects/.test(ctx) && /ATLS Realtors \(real estate, Lagos; fit 82; drafted\)/.test(ctx) && !/Gone Ltd/.test(ctx));
+  t('no pipeline context for non-bizdev briefs', (await O.firmContext(fdb, { tracks: ['media'] })) === '');
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -20,6 +20,42 @@ export function normaliseTrack(t) {
   return TRACKS.includes(k) ? k : null;
 }
 
+/**
+ * Map the model's owner string to a roster id. It may write "researcher",
+ * "Orion", "researcher (Orion)" or "Orion + Tosin"; the first staff id or name
+ * that appears wins. Unknown → null (caller falls back to the track owner).
+ */
+export function resolveOwner(value) {
+  const s = String(value || '').toLowerCase();
+  if (!s) return null;
+  if (ROSTER[s.trim()]) return s.trim();
+  let best = null;
+  for (const a of Object.values(ROSTER)) {
+    for (const token of [a.id, a.name.toLowerCase()]) {
+      const m = new RegExp(`(^|[^a-z])${token}([^a-z]|$)`).exec(s);
+      if (m && (best === null || m.index < best.at)) best = { id: a.id, at: m.index };
+    }
+  }
+  return best?.id || null;
+}
+
+/** Clip on a word boundary with an ellipsis, so "trigger, and c" never happens. */
+function clipWords(v, max) {
+  const t = String(v ?? '').replace(/\s+/g, ' ').trim();
+  if (t.length <= max) return t;
+  const cut = t.slice(0, max - 1);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), max * 0.6)).replace(/[\s,;:–—-]+$/, '')}…`;
+}
+
+function timelineLine(p) {
+  if (typeof p === 'string') return clipWords(p, 400);
+  const phase = clipWords(p?.phase, 60);
+  const dur = clipWords(p?.duration, 30);
+  const showDur = dur && !phase.toLowerCase().includes(dur.toLowerCase());
+  const items = Array.isArray(p?.items) ? p.items.slice(0, 6).map((i) => clipWords(i, 160)).filter(Boolean) : [];
+  return `${phase}${showDur ? ` (${dur})` : ''}${items.length ? `: ${items.join('; ')}` : ''}`;
+}
+
 export function normaliseBlueprint(raw, brief) {
   const b = raw && typeof raw === 'object' ? raw : {};
   const tracks = [...new Set((brief.tracks || []).map(normaliseTrack).filter(Boolean))];
@@ -27,8 +63,7 @@ export function normaliseBlueprint(raw, brief) {
 
   let tasks = list(b.tasks, limits.maxTasks).filter((t) => t && typeof t === 'object').map((t) => {
     const track = normaliseTrack(t.track) || tracks[0] || 'technology';
-    const owner = ROSTER[String(t.owner || '').toLowerCase()] ? String(t.owner).toLowerCase()
-      : Object.values(ROSTER).find((a) => a.name.toLowerCase() === String(t.owner || '').toLowerCase())?.id || TRACK_OWNER[track];
+    const owner = resolveOwner(t.owner) || TRACK_OWNER[track];
     return {
       track, owner: owner === 'nexus' || owner === 'synthesizer' ? TRACK_OWNER[track] : owner,
       title: str(t.title, 140) || 'Untitled task',
@@ -49,7 +84,7 @@ export function normaliseBlueprint(raw, brief) {
     objective:   str(b.objective, 600),
     scope:       { in: list(b.scope?.in ?? b.in_scope, 8), out: list(b.scope?.out ?? b.out_of_scope, 6) },
     deliverables: list(b.deliverables, 10).map((d) => (typeof d === 'string' ? d : str(d?.name || d?.title, 200))).filter(Boolean),
-    timeline:    list(b.timeline, 8).map((p) => (typeof p === 'string' ? p : `${str(p?.phase, 60)}${p?.duration ? ` (${str(p.duration, 30)})` : ''}${p?.items ? `: ${list(p.items, 5, 80).join('; ')}` : ''}`)).filter(Boolean),
+    timeline:    list(b.timeline, 8, 400).map(timelineLine).filter(Boolean),
     risks:       list(b.risks, 6).map((r) => (typeof r === 'string' ? r : `${str(r?.risk, 160)}${r?.mitigation ? ` → ${str(r.mitigation, 160)}` : ''}`)).filter(Boolean),
     cost:        str(typeof b.cost === 'string' ? b.cost : b.cost?.summary, 400) || 'Free tiers only (Render free, Supabase free, existing Slack/Notion/Zoho).',
     tosinActions: list(b.tosin_actions ?? b.tosinActions, 8),
