@@ -17,6 +17,12 @@ export async function buildReplyAfterApproval(approval) {
     return onOutreachDecision(approval);
   }
 
+  // Ops-room external step (email / publish / spend) raised by an agent after sign-off.
+  if (approval.approvalType === 'ops_external_action') {
+    const { onExternalActionDecision } = await import('./opsRoom/opsRoom.js');
+    return onExternalActionDecision(approval);
+  }
+
   if (approval.decision === 'approved') {
     if (approval.approvalType === 'blog_post' && approval.payload) {
       const { runApprovedBlogPublish } = await import('./blogApprovalFlow.js');

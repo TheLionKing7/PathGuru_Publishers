@@ -252,6 +252,14 @@ export async function handleSlackBlockAction(payload) {
     const taskId   = action.value || '';
     if (!taskId) continue;
 
+    // Ops-room blueprint card: Sign / Request changes / Reject (owner only, checked inside).
+    if (actionId === 'ops_sign' || actionId === 'ops_changes' || actionId === 'ops_reject') {
+      const { handleOpsAction } = await import('./opsRoom/opsRoom.js');
+      const r = await handleOpsAction({ actionId, value: taskId, userId: slackUserId, triggerId: payload.trigger_id, channel, ts });
+      results.push({ actionId, handled: r.ok });
+      continue;
+    }
+
     if (actionId === 'approve') {
       const result = await decideApproval(taskId, 'approve', `Approved via Slack by @${user}`, {}, { surface: 'slack', channel, slackUserId, slackUsername: user });
       results.push({ actionId, handled: result.handled });
@@ -277,6 +285,15 @@ export async function handleSlackViewSubmission(payload) {
   const channel = meta.channel || '';
   const ts = meta.ts || '';
   const values = view.state?.values || {};
+
+  if (view.callback_id === 'ops_changes' || view.callback_id === 'ops_reject') {
+    const { handleOpsViewSubmission } = await import('./opsRoom/opsRoom.js');
+    const r = await handleOpsViewSubmission({
+      callbackId: view.callback_id, privateMetadata: view.private_metadata,
+      note: String(values.note?.note?.value || '').trim(), userId: slackUserId,
+    });
+    return { ok: r.ok, handled: r.ok };
+  }
 
   if (view.callback_id === 'approval_reject') {
     const reason = String(values.reason?.reason?.value || '').trim() || 'unspecified';
@@ -304,6 +321,11 @@ export async function handleSlackViewSubmission(payload) {
 export async function handleSlashCommand(form) {
   const command = String(form.command || '').trim();
   const userId  = String(form.user_id  || '').trim();
+
+  if (command === '/brief') {
+    const { handleBriefSlashCommand } = await import('./opsRoom/opsRoom.js');
+    return handleBriefSlashCommand(form);
+  }
 
   if (command === '/commission') {
     const { handleCommissionSlashCommand } = await import('./contentCommissionSlack.js');
@@ -354,6 +376,16 @@ export async function handleSlackEventCallback(payload) {
   // marks messages Nexus sent; subtype marks bot_message / message_changed /
   // message_deleted, none of which are fresh human input.
   if (event.bot_id || event.subtype) return { ok: true, handled: false };
+
+  // Ops room first: brief threads and "brief: …" intake (no-op unless OPS_ROOM_ENABLED=1).
+  // app_mention and message both arrive for one mention; only handle it once.
+  if (event.type === 'app_mention' || event.type === 'message') {
+    const { handleOpsMessage } = await import('./opsRoom/opsRoom.js');
+    const dupOfMention = event.type === 'message' && /<@[A-Z0-9]+>/.test(String(event.text || '')) && event.channel_type !== 'im';
+    if (!dupOfMention && await handleOpsMessage(event).catch((e) => { console.warn('[OpsRoom] message error:', e.message); return false; })) {
+      return { ok: true, handled: true };
+    }
+  }
 
   if (event.type === 'app_mention') {
     const { handleSlackConversation } = await import('./slackConversation.js');

@@ -3695,6 +3695,56 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // ── Ops room (operator-gated: these are non-public /api/* paths) ──────────
+  // GET /api/ops/briefs?status=…   list · GET /api/ops/briefs/:id   thread + blueprint
+  // POST /api/ops/briefs {text}    open a brief from the console (OPS_ROOM_ENABLED=1)
+  // POST /api/ops/briefs/:id/cancel · GET /api/ops/status
+  if (path === '/api/ops/status' && req.method === 'GET') {
+    try {
+      const { getOpsRoomStatus, formatOpsRoomLine } = await import('./skills/opsRoom/opsRoom.js');
+      const s = await getOpsRoomStatus();
+      json(res, { ...s, line: formatOpsRoomLine(s) });
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+  if (path === '/api/ops/briefs' && req.method === 'GET') {
+    try {
+      const { listBriefs } = await import('./skills/opsRoom/opsRoom.js');
+      json(res, { briefs: await listBriefs({ status: url.searchParams.get('status'), limit: url.searchParams.get('limit') }) });
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+  if (path === '/api/ops/briefs' && req.method === 'POST') {
+    try {
+      const raw = await readRawBody(req);
+      let body = {};
+      try { body = JSON.parse(raw.toString('utf8') || '{}'); } catch {}
+      const { createBrief } = await import('./skills/opsRoom/opsRoom.js');
+      const r = await createBrief({ text: body.text, source: body.leadId ? 'aria' : 'console', sourceRef: body.leadId || null });
+      if (!r.ok && !r.duplicate) { err(res, r.error, 400); return; }
+      json(res, r);
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+  if (/^\/api\/ops\/briefs\/[0-9a-f-]{36}$/.test(path) && req.method === 'GET') {
+    try {
+      const { getBriefDetail } = await import('./skills/opsRoom/opsRoom.js');
+      const r = await getBriefDetail(path.split('/')[4]);
+      if (!r) { err(res, 'not found', 404); return; }
+      json(res, r);
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+  if (/^\/api\/ops\/briefs\/[0-9a-f-]{36}\/cancel$/.test(path) && req.method === 'POST') {
+    try {
+      const { cancelBrief } = await import('./skills/opsRoom/opsRoom.js');
+      const r = await cancelBrief(path.split('/')[4]);
+      if (!r.ok) { err(res, r.error, 409); return; }
+      json(res, r);
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
   // GET /api/marketer/status — funnel counts (operator)
   if (req.method === 'GET' && path === '/api/marketer/status') {
     try {

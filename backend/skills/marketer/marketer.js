@@ -590,7 +590,14 @@ export async function setProspectOutcome(id, outcome, { note = '', db = getSupab
   }).catch(() => null));
   await db.from('marketer_prospect').update({ status: 'won', won_at: nowIso, handoff_job_ids: jobs.filter(Boolean), updated_at: nowIso }).eq('id', id);
   if (p.lead_id) await db.from('leads').update({ status: 'won', updated_at: nowIso }).eq('id', p.lead_id);
-  return { ok: true, status: 'won', handoffJobIds: jobs.filter(Boolean) };
+  // Ops room (when on): the won client becomes a brief the team turns into a blueprint.
+  let briefId = null;
+  try {
+    const { createBrief } = await import('../opsRoom/opsRoom.js');
+    const r = await createBrief({ text: `New client won: ${client}. ${ctx} Plan the delivery across the tracks it needs.`, source: 'marketer', sourceRef: p.id, db });
+    briefId = r.ok ? r.briefId || null : null;
+  } catch (e) { console.warn('[Marketer] ops-room brief skipped:', e.message); }
+  return { ok: true, status: 'won', handoffJobIds: jobs.filter(Boolean), briefId };
 }
 
 export async function unsubscribeProspect(prospectId, token, { db = getSupabase() } = {}) {
