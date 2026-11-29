@@ -27,6 +27,26 @@ export function opsChannels() {
   };
 }
 
+/**
+ * One boot-log line describing the room's wiring (channel IDs and which vars
+ * fall back; no secrets). Lets the deploy log prove the env is what we expect.
+ */
+export function opsRoomConfigSummary() {
+  if (!isOpsRoomEnabled()) return 'disabled (set OPS_ROOM_ENABLED=1 to open the ops room)';
+  const c = opsChannels();
+  const src = (k, own) => (env(own) ? c[k] : `${c.ops || 'unset'} (fallback — ${own} unset)`);
+  const missing = [];
+  if (!c.ops) missing.push('SLACK_OPS_ROOM_CHANNEL/SLACK_OPS_CHANNEL');
+  if (!ownerUserId()) missing.push('SLACK_OWNER_USER_ID');
+  if (!env('SLACK_BOT_TOKEN')) missing.push('SLACK_BOT_TOKEN');
+  const room = env('SLACK_OPS_ROOM_CHANNEL') ? c.ops : `${c.ops || 'unset'} (SLACK_OPS_CHANNEL)`;
+  const notion = env('NOTION_BLUEPRINTS_DB_ID') && env('NOTION_API_KEY') ? 'on' : 'off (NOTION_BLUEPRINTS_DB_ID or NOTION_API_KEY unset)';
+  return `enabled — room ${room}, technology ${src('technology', 'SLACK_TECH_CHANNEL')}, `
+    + `bizdev ${src('bizdev', 'SLACK_BIZDEV_CHANNEL')}, media ${src('media', 'SLACK_MEDIA_CHANNEL')}, `
+    + `owner ${ownerUserId() ? 'set' : 'UNSET'}, Notion blueprints ${notion}`
+    + (missing.length ? ` — MISSING: ${missing.join(', ')}` : '');
+}
+
 export function trackChannel(track) { return opsChannels()[track] || opsChannels().ops; }
 
 export function ownerUserId() { return env('SLACK_OWNER_USER_ID'); }

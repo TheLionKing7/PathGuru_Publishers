@@ -368,6 +368,19 @@ export async function handleSlashCommand(form) {
     : { text: ':arrow_forward: System resumed. Outbound sends are enabled.' };
 }
 
+/**
+ * A channel `message` that tags the BOT also arrives as an `app_mention`, so the
+ * message copy is skipped. A message that tags some other person gets no
+ * app_mention and must still be handled. The bot's user id comes from the
+ * payload's authorizations; if it is unknown, any tag counts as the bot.
+ */
+export function isDuplicateOfMention(event, payload = {}) {
+  if (event?.type !== 'message' || event.channel_type === 'im') return false;
+  const text = String(event.text || '');
+  const botUserId = payload.authorizations?.[0]?.user_id || null;
+  return botUserId ? text.includes(`<@${botUserId}>`) : /<@[A-Z0-9]+>/.test(text);
+}
+
 /** Handle an Events API `event_callback` — mentions, DMs, and active-thread replies. */
 export async function handleSlackEventCallback(payload) {
   const event = payload.event || {};
@@ -381,7 +394,7 @@ export async function handleSlackEventCallback(payload) {
   // app_mention and message both arrive for one mention; only handle it once.
   if (event.type === 'app_mention' || event.type === 'message') {
     const { handleOpsMessage } = await import('./opsRoom/opsRoom.js');
-    const dupOfMention = event.type === 'message' && /<@[A-Z0-9]+>/.test(String(event.text || '')) && event.channel_type !== 'im';
+    const dupOfMention = isDuplicateOfMention(event, payload);
     if (!dupOfMention && await handleOpsMessage(event).catch((e) => { console.warn('[OpsRoom] message error:', e.message); return false; })) {
       return { ok: true, handled: true };
     }
