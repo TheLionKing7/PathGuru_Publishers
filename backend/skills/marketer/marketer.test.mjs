@@ -9,6 +9,8 @@ import {
 } from './compliance.js';
 import { dailyCap, lagosDayStartIso, inSendWindow, DEFAULT_LIMITS } from './config.js';
 import { buildQueries, pickQueries, candidatesFromResults, robotsAllows, extractEmails, findPublicContact, isNonProspectDomain } from './discovery.js';
+import { SENDER_PERSONAS, DEFAULT_CC, signAsPersona, pickBalancedPersona, ensurePersona, outreachCc, personaSignature } from './persona.js';
+import { REPLY_SIGNATURE } from '../emailReplyDraft.js';
 import { sendZohoMail, listZohoAccounts, isZohoConfigured, zohoDomain, _resetZohoToken } from './zohoMail.js';
 import {
   runProspecting, onOutreachDecision, runSendTick, matchProspectReply, replySentiment, stripQuoted,
@@ -20,6 +22,7 @@ const t = (name, cond) => { cond ? (pass++, console.log('  PASS', name)) : (fail
 process.env.CRON_SECRET = 'test-secret';
 delete process.env.MARKETER_DAILY_CAP;
 delete process.env.MARKETER_POSTAL_ADDRESS;
+delete process.env.MARKETER_CC;
 
 const NOW = Date.parse('2026-12-01T10:00:00Z'); // Tuesday, 11:00 Lagos
 const ICP = {
@@ -119,7 +122,11 @@ console.log('— Zoho adapter —');
   const sendCall = calls.find((c) => c.u.endsWith('/messages'));
   t('refresh-token flow then send (EU data centre)', s1.ok && s1.messageId === '999' && sendCall.o.headers.Authorization === 'Zoho-oauthtoken AT');
   t('from address is ZOHO_FROM', JSON.parse(sendCall.o.body).fromAddress === 'enquiries@digitafusion.com');
-  t('access token cached (1 refresh for 2 sends)', s2.ok && calls.filter((c) => c.u.includes('/oauth/')).length === 1);
+  t('no ccAddress when cc not given', !('ccAddress' in JSON.parse(sendCall.o.body)));
+  calls.length = 0;
+  await sendZohoMail({ to: 'info@z.ng', cc: 'boroji.hopewell@digitafusion.com', subject: 'Hi', html: 'x', fetchImpl });
+  t('ccAddress sent to Zoho', JSON.parse(calls.find((c) => c.u.endsWith('/messages')).o.body).ccAddress === 'boroji.hopewell@digitafusion.com');
+  t('access token cached (no refresh on later sends)', s2.ok && calls.filter((c) => c.u.includes('/oauth/')).length === 0);
   const rl = await sendZohoMail({ to: 'a@b.ng', subject: 's', html: 'h', fetchImpl: async (u) => u.includes('/oauth/') ? { ok: true, json: async () => ({ access_token: 'AT' }) } : { ok: false, status: 429, json: async () => ({}) } });
   t('429 → rateLimited, no throw', rl.ok === false && rl.rateLimited);
   t('account lookup for setup', (await listZohoAccounts({ fetchImpl }))[0].accountId === '123');
@@ -150,7 +157,9 @@ const runDeps = (over = {}) => ({
   t('found → qualified → drafted in one run', r.found === 1 && r.qualified === 1 && r.drafted === 1 && p.status === 'drafted');
   t('consent basis + public source recorded', /NDPA/.test(p.consent_basis) && p.contact_source_url === 'https://acmehomes.ng/contact');
   t('approval card is marketer_outreach with prospect ref', runDeps.approvals[0].approvalType === 'marketer_outreach' && runDeps.approvals[0].payload.prospectId === p.id && p.approval_task_id === 'appr-1');
-  t('draft carries signature, detail shows opt-out footer', /Lead Architect/.test(p.draft_body) && /unsubscribe/.test(runDeps.approvals[0].detail));
+  t('draft signed by a persona, no house title', p.draft_body.endsWith(`${p.sender_persona}, Digital Fusion Labs`) && SENDER_PERSONAS.includes(p.sender_persona) && !/Lead Architect|Boroji/.test(p.draft_body));
+  t('detail shows opt-out footer, persona and CC', /unsubscribe/.test(runDeps.approvals[0].detail) && runDeps.approvals[0].detail.includes(`signed by ${p.sender_persona} | CC: ${DEFAULT_CC}`));
+  t('card payload carries persona + CC', runDeps.approvals[0].payload.senderPersona === p.sender_persona && runDeps.approvals[0].payload.cc === DEFAULT_CC);
   t('Tavily budget: 4 searches max per scheduled run, logged', r.searches === 4 && db.tables.marketer_search_log.length === 4);
   t('go-live stamped on first enabled run', Boolean(db.tables.marketer_config.find((c) => c.key === 'limits').value.go_live_at));
   const again = await runProspecting({ db, deps: runDeps() });
@@ -182,7 +191,7 @@ const drafted = (over = {}) => ({ id: 'p1', domain: 'acmehomes.ng', company_name
   const db = makeFakeDb(baseTables({ marketer_prospect: [drafted()] }));
   const reply = await onOutreachDecision({ decision: 'approved', payload: { prospectId: 'p1', draftBody: 'edited body' }, feedback: 'ok' }, { db, deps: { now: () => NOW, senderReady: async () => false } });
   const p = db.tables.marketer_prospect[0];
-  t('approve → approved with Tosin\'s edit', p.status === 'approved' && p.draft_body === 'edited body' && /queued/.test(reply));
+  t('approve → approved with Tosin\'s edit', p.status === 'approved' && p.draft_body.startsWith('edited body\n\n') && p.draft_body.endsWith(', Digital Fusion Labs') && /queued/.test(reply));
   t('reply warns when Zoho not connected', /Zoho/.test(reply));
 }
 {
@@ -206,6 +215,8 @@ const sendDeps = (over = {}) => ({
   const r = await runSendTick({ db, deps: sendDeps() });
   const p = db.tables.marketer_prospect[0];
   t('approved → sent via Zoho with footer', r.sent === 1 && p.status === 'sent' && /unsubscribe/.test(sendDeps.sent[0].html) && p.provider_message_id === 'm1');
+  t('every send CCs Boroji by default', sendDeps.sent[0].cc === 'boroji.hopewell@digitafusion.com');
+  t('pre-persona draft gets a persona at send and is re-signed', SENDER_PERSONAS.includes(p.sender_persona) && sendDeps.sent[0].html.includes(`${p.sender_persona}, Digital Fusion Labs`));
   t('send logged with prospect_id (feeds cap + 24h rule)', db.tables.outbound_send_log[0].prospect_id === 'p1');
 }
 {
@@ -253,7 +264,7 @@ const sentP = (over = {}) => drafted({ status: 'sent', sent_at: '2026-11-30T10:0
 }
 {
   const jobs = [];
-  const db = makeFakeDb(baseTables({ marketer_prospect: [sentP()] }));
+  const db = makeFakeDb(baseTables({ marketer_prospect: [sentP({ sender_persona: 'Laural Peterside' })] }));
   const m = await matchProspectReply({
     db, row: { id: 'in2' }, payload: { from: 'ada@acmehomes.ng', body: "Yes, let's talk next week.", subject: 'Re: Faster replies' },
     category: 'client_enquiry', extracted: { senderName: 'Ada Obi' },
@@ -263,6 +274,7 @@ const sentP = (over = {}) => drafted({ status: 'sent', sent_at: '2026-11-30T10:0
   t('colleague on the same domain is matched', m.matched && p.status === 'replied' && p.reply_inbound_id === 'in2');
   t('positive → lead created (source marketer)', db.tables.leads.length === 1 && db.tables.leads[0].intake_data.source === 'marketer' && p.lead_id === db.tables.leads[0].id);
   t('positive → Nova diagnostic-prep job on the bus', jobs[0]?.agentId === 'nova' && jobs[0].input.action === 'intake_review');
+  t('positive → booking draft signed by the same persona', m.persona === 'Laural Peterside' && m.draft.body.endsWith('Laural Peterside, Digital Fusion Labs') && !/Boroji/.test(m.draft.body));
   t('positive → booking follow-up draft with link', /agency\/booking/.test(m.draft.body) && m.draft.body.startsWith('Hi Ada,') && m.draft.subject === 'Re: Faster replies');
 }
 {
@@ -276,6 +288,38 @@ const sentP = (over = {}) => drafted({ status: 'sent', sent_at: '2026-11-30T10:0
   const db = makeFakeDb(baseTables({ marketer_prospect: [drafted({ status: 'drafted' })] }));
   const m = await matchProspectReply({ db, payload: { from: 'info@acmehomes.ng', body: 'interested' }, category: 'other', deps: { now: () => NOW } });
   t('never-emailed prospect is not matched', m.matched === false);
+}
+
+console.log('— personas + CC —');
+{
+  const db = makeFakeDb(baseTables({ marketer_prospect: [] }));
+  for (let i = 0; i < 6; i++) db.tables.marketer_prospect.push({ id: `q${i}`, domain: `d${i}.ng`, sender_persona: null });
+  const got = [];
+  for (const p of db.tables.marketer_prospect) got.push(await ensurePersona(db, p));
+  t('balanced round-robin across the 3 personas', got.join('|') === [...SENDER_PERSONAS, ...SENDER_PERSONAS].join('|'));
+  const again = await ensurePersona(db, db.tables.marketer_prospect[0]);
+  t('persona persists once assigned', again === SENDER_PERSONAS[0] && db.tables.marketer_prospect[0].sender_persona === SENDER_PERSONAS[0]);
+  db.tables.marketer_prospect.push({ id: 'q9', domain: 'x.ng', sender_persona: null }, { id: 'q10', domain: 'y.ng', sender_persona: 'Fola Haastrup' });
+  t('least-used persona picked next', (await pickBalancedPersona(db)) === 'Laural Peterside');
+  t('exactly the three approved names', SENDER_PERSONAS.join('|') === 'Fola Haastrup|Laural Peterside|Femi Philips');
+}
+{
+  const old = `Hello team,\n\nBody.\n\n${REPLY_SIGNATURE}`;
+  const s1 = signAsPersona(old, 'Femi Philips');
+  t('house signature replaced by persona', s1 === 'Hello team,\n\nBody.\n\nFemi Philips, Digital Fusion Labs');
+  t('re-signing is idempotent / switches cleanly', signAsPersona(s1, 'Femi Philips') === s1 && signAsPersona(s1, 'Fola Haastrup').endsWith('\n\nFola Haastrup, Digital Fusion Labs') && !signAsPersona(s1, 'Fola Haastrup').includes('Femi'));
+  t('internal agent names still stripped', !/Nexus/.test(signAsPersona('Hi\nNexus here\nThanks', 'Femi Philips')));
+  t('signature format', personaSignature('Fola Haastrup') === 'Fola Haastrup, Digital Fusion Labs');
+  process.env.MARKETER_CC = 'Ops@DigitaFusion.com'; const c1 = outreachCc();
+  process.env.MARKETER_CC = 'none'; const c2 = outreachCc();
+  process.env.MARKETER_CC = 'not-an-email'; const c3 = outreachCc();
+  delete process.env.MARKETER_CC;
+  t('MARKETER_CC override / none / invalid→default', c1 === 'ops@digitafusion.com' && c2 === null && c3 === DEFAULT_CC && outreachCc() === DEFAULT_CC);
+}
+{
+  const db = makeFakeDb(baseTables({ marketer_prospect: [drafted({ sender_persona: 'Femi Philips' })] }));
+  await onOutreachDecision({ decision: 'approved', payload: { prospectId: 'p1', draftBody: 'Edited text, no sign-off' } }, { db, deps: { now: () => NOW, senderReady: async () => true } });
+  t('Tosin\'s edit keeps the persona sign-off', db.tables.marketer_prospect[0].draft_body === 'Edited text, no sign-off\n\nFemi Philips, Digital Fusion Labs');
 }
 
 console.log('— outcomes, opt-out link, schedule, status —');

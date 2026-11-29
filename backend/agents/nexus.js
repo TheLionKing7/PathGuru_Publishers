@@ -627,8 +627,10 @@ export class Nexus extends AgentBase {
         const approvalId = await this._ensureEmailApprovalTask(row, payload, draftSubject, draftBody, category, extracted);
         return { id: row?.id || null, approvalId, needsReply: true, classification: category, extracted, draftSubject, draftBody, marketer: marketerMatch };
       }
-      if (marketerMatch.forceCategory && !shouldDraft(category)) {
-        return this._draftInboundReply(row, payload, marketerMatch.forceCategory, extracted);
+      if (marketerMatch.forceCategory) {
+        // Same persona that wrote to them signs the reply.
+        const draftCategory = shouldDraft(category) ? category : marketerMatch.forceCategory;
+        return this._draftInboundReply(row, payload, draftCategory, extracted, { signAs: marketerMatch.persona || null });
       }
     }
 
@@ -677,13 +679,17 @@ export class Nexus extends AgentBase {
   }
 
   /** Stage 2 + 3 for one classified inbound message: draft, store, queue approval. */
-  async _draftInboundReply(row, payload, category, extracted, { retried = false } = {}) {
+  async _draftInboundReply(row, payload, category, extracted, { retried = false, signAs = null } = {}) {
     const db = getSupabase();
     // Stage 2 + 3 — grounded composition + fixed shape (a decline for not_a_fit).
     const { draftSubject, draftBody: rawDraftBody } = await this.draftEmailReply(payload, extracted, category);
     // System post-processing before storage: strip any leaked internal name and
     // append the human signature (the model never writes a signature itself).
-    const draftBody = finalizeEmailDraft(rawDraftBody);
+    let draftBody = finalizeEmailDraft(rawDraftBody);
+    if (signAs && draftBody) {
+      const { signAsPersona } = await import('../skills/marketer/persona.js');
+      draftBody = signAsPersona(draftBody, signAs) || draftBody;
+    }
 
     if (db && row?.id) {
       await db.from('inbound_message').update({

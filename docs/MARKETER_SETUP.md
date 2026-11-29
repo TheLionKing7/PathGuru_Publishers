@@ -40,6 +40,16 @@ The Marketer looks for prospects every day and drafts outreach for Tosin to appr
   - The consent basis and source page are recorded for each contact.
 - This is not legal advice. The research recommended a one-time review by Nigerian counsel for NDPA.
 
+## 2b. Sender personas and CC
+
+- Every prospect is assigned **one** sender persona the first time it's drafted. Assignment is balanced round-robin across exactly **Fola Haastrup**, **Laural Peterside** and **Femi Philips**, and is stored in `marketer_prospect.sender_persona`. The same persona signs every message to that prospect: the first touch, the booking follow-up and reply drafts.
+- The signature is `<Name>, Digital Fusion Labs`, with no other title.
+- The From address stays `ZOHO_FROM` (enquiries@digitafusion.com). Zoho's send API can't set a per-message display name: `fromAddress` must be the mailbox address, and the display name is a mailbox-level setting. So the persona appears in the signature only. To keep the From line neutral, set the mailbox's display name in Zoho Mail (Settings → Mail accounts → enquiries@ → Display name) to something like **Digital Fusion Labs**.
+- Every outreach send **CCs boroji.hopewell@digitafusion.com** (Zoho `ccAddress`). Override with `MARKETER_CC=someone@digitafusion.com`, or set `MARKETER_CC=none` to turn the CC off.
+- The Slack approval card shows **Signed by** (the persona) and **CC** for every draft.
+- Drafts written before personas existed are re-signed with the prospect's persona when Tosin approves them and again at send time.
+- Reply drafts for marketer prospects (booking follow-ups and answers to questions) use the persona signature. They still go out through the existing Make reply path, which does not add the CC.
+
 ## 3. Turn it on
 
 Set `MARKETER_ENABLED=1` on Render. After that:
@@ -62,6 +72,7 @@ Set `MARKETER_ENABLED=1` on Render. After that:
 | `MARKETER_DIAGNOSTIC_URL` | https://www.digitafusion.com/diagnostic | Link in first-touch emails |
 | `MARKETER_BOOKING_URL` | /agency/booking/start/ai-automation | Link in booking follow-ups |
 | `MARKETER_UNSUBSCRIBE_SECRET` | falls back to CRON_SECRET | HMAC key for opt-out links |
+| `MARKETER_CC` | boroji.hopewell@digitafusion.com | CC on every outreach send (`none` turns it off) |
 
 The ICP and limits are stored in `public.marketer_config` (keys `icp` and `limits`), so you can edit them without a deploy.
 

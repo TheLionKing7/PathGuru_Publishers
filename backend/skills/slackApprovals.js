@@ -90,6 +90,7 @@ function buildFactsMarkdown(approvalType, payload) {
       `*Market:* ${p.market || '—'} · ${p.city || '—'} · ${p.sector || '—'} · fit ${p.fitScore ?? '—'}/5`,
       `*Why:* ${p.fitReasons || '—'}`,
       `*To:* ${p.to || '—'} (public business address: ${p.contactSourceUrl || '—'})`,
+      `*Signed by:* ${p.senderPersona || '—'} · *CC:* ${p.cc || 'none'}`,
       `*Subject:* ${p.draftSubject || '—'}`,
       `_Sender identity + opt-out footer is added automatically. Sends in business hours within the daily cap._`,
     ].join('\n');
