@@ -40,6 +40,7 @@ export const NOTION_DATABASES = Object.freeze([
   { key: 'briefings',   env: 'NOTION_BRIEFINGS_DB_ID',    label: 'CEO Briefings' },
   { key: 'agents',      env: 'NOTION_AGENT_HEALTH_DB_ID', label: 'Agent Health' },
   { key: 'tasks',       env: 'NOTION_TASKS_DB_ID',        label: 'AI Agent Task Log' },
+  { key: 'blueprints',  env: 'NOTION_BLUEPRINTS_DB_ID',   label: 'Blueprints (ops room)' },
 ]);
 
 const TRACK = { bd: 'Business Development', automation: 'AI Automation & SaaS', digital_media: 'Digital Media', general: 'General Enquiry' };
