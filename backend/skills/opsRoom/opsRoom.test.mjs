@@ -209,5 +209,27 @@ console.log('— job runner routes ops_room_* to the ops room as that agent —'
   t("agent's own execute() not used; ops room answered", r.outcome === 'completed' && !executed && /off/.test(jdb.tables.tasks[0].output.skipped));
 }
 
+console.log('— boot summary + mention de-dupe —');
+{
+  const { opsRoomConfigSummary } = await import('./config.js');
+  const { isDuplicateOfMention } = await import('../slackApprovals.js');
+  const keep = { ...process.env };
+  delete process.env.OPS_ROOM_ENABLED;
+  t('summary says disabled when off', /^disabled/.test(opsRoomConfigSummary()));
+  Object.assign(process.env, { OPS_ROOM_ENABLED: '1', SLACK_OPS_ROOM_CHANNEL: 'CROOM', SLACK_TECH_CHANNEL: 'CTECH', SLACK_BOT_TOKEN: 'xoxb-test' });
+  delete process.env.SLACK_MEDIA_CHANNEL; delete process.env.NOTION_BLUEPRINTS_DB_ID;
+  const line = opsRoomConfigSummary();
+  t('summary names channels and fallbacks, never the token', /room CROOM/.test(line) && /technology CTECH/.test(line) && /media CROOM \(fallback — SLACK_MEDIA_CHANNEL unset\)/.test(line) && /Notion blueprints off/.test(line) && !/xoxb/.test(line));
+  for (const k of Object.keys(process.env)) if (!(k in keep)) delete process.env[k];
+  Object.assign(process.env, keep);
+
+  const auth = { authorizations: [{ user_id: 'UBOT' }] };
+  t('message tagging the bot is the app_mention duplicate', isDuplicateOfMention({ type: 'message', text: '<@UBOT> changes: x' }, auth));
+  t('message tagging another person is NOT skipped', !isDuplicateOfMention({ type: 'message', text: 'changes: loop in <@UBORO>' }, auth));
+  t('app_mention itself is never a duplicate', !isDuplicateOfMention({ type: 'app_mention', text: '<@UBOT> hi' }, auth));
+  t('DMs are never duplicates', !isDuplicateOfMention({ type: 'message', channel_type: 'im', text: '<@UBOT> hi' }, auth));
+  t('unknown bot id: any tag treated as the bot (old behaviour)', isDuplicateOfMention({ type: 'message', text: '<@UX> hi' }, {}));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

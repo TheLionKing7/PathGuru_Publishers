@@ -5313,6 +5313,19 @@ async function startup() {
   } else {
     console.log('[Marketer] disabled (set MARKETER_ENABLED=1 to start prospecting)');
   }
+  // Ops room wiring — one line so the deploy log shows channels/owner/Notion and
+  // whether agents post under their own names (chat:write.customize).
+  try {
+    const { opsRoomConfigSummary, isOpsRoomEnabled } = await import('./skills/opsRoom/config.js');
+    let line = `[OpsRoom] ${opsRoomConfigSummary()}`;
+    if (isOpsRoomEnabled() && process.env.SLACK_BOT_TOKEN) {
+      const { canCustomizeIdentity } = await import('./skills/opsRoom/slackIdentity.js');
+      line += (await canCustomizeIdentity())
+        ? ', identity per-agent (chat:write.customize)'
+        : ', identity name-prefix (add chat:write.customize for per-agent names)';
+    }
+    console.log(line);
+  } catch (e) { console.warn('[OpsRoom] config check failed:', e.message); }
   // NOTE: checkEscalationTriggers() is NOT called on startup — it runs inside
   // generateDailyBriefing() at 7am only. Calling it on every restart caused
   // a Chrome notification flood on every Render deploy/spin-up.
