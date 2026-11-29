@@ -18,7 +18,7 @@
  */
 
 import { getSupabase } from '../../supabaseClient.js';
-import { finalizeEmailDraft } from '../emailReplyDraft.js';
+import { ensurePersona, signAsPersona, outreachCc } from './persona.js';
 import { countWords } from '../inboundEmailPipeline.js';
 import { computeBackoffMs } from '../retryPolicy.js';
 import { touchAgent } from '../agentActivity.js';
@@ -145,20 +145,22 @@ Rules:
 Return JSON only: {"subject": "<= 8 words, specific, no clickbait", "body": "..."}`;
 }
 
-async function draftOutreach(p, deps) {
+async function draftOutreach(p, deps, persona) {
   let d = parseJson(await deps.llm(buildDraftPrompt(p), DRAFT_SYSTEM));
   if (!d.body) throw new Error(`draft generation returned no body for ${p.domain}`);
   if (countWords(d.body) > 130) {
     const again = parseJson(await deps.llm(`${buildDraftPrompt(p)}\n\nYour previous draft was ${countWords(d.body)} words. Rewrite it under 110 words.`, DRAFT_SYSTEM));
     if (again.body) d = again;
   }
-  const body = finalizeEmailDraft(String(d.body).trim());
+  const body = signAsPersona(String(d.body).trim(), persona);
   if (!body) throw new Error(`draft for ${p.domain} was empty after guards`);
   return { subject: String(d.subject || `A quick idea for ${p.company_name || p.domain}`).slice(0, 120), body };
 }
 
 export function outreachApprovalRequest(p) {
   const footer = complianceFooter(p);
+  const cc = outreachCc();
+  const from = process.env.ZOHO_FROM || 'enquiries@digitafusion.com';
   return {
     approvalType: 'marketer_outreach',
     subject: `Outreach — ${p.company_name || p.domain}${p.city ? ` (${p.city})` : ''}`,
@@ -167,6 +169,7 @@ export function outreachApprovalRequest(p) {
       `Market: ${p.market} | City: ${p.city || '—'} | Sector: ${p.sector || '—'} | Fit: ${p.fit_score ?? '—'}/5`,
       `Why: ${p.fit_reasons || '—'}`,
       `To: ${p.contact_email} (published at ${p.contact_source_url || p.source_url || '—'})`,
+      `From: ${from} — signed by ${p.sender_persona || '—'} | CC: ${cc || 'none'}`,
       `Basis: ${p.consent_basis || '—'}`,
       '',
       `Subject: ${p.draft_subject}`,
@@ -187,6 +190,8 @@ export function outreachApprovalRequest(p) {
       fitReasons: p.fit_reasons,
       consentBasis: p.consent_basis,
       contactSourceUrl: p.contact_source_url,
+      senderPersona: p.sender_persona || null,
+      cc,
       draftSubject: p.draft_subject,
       draftBody: p.draft_body,
     },
@@ -288,8 +293,9 @@ export async function runProspecting({ db = getSupabase(), deps, force = false }
           await db.from('marketer_prospect').update({ status: 'disqualified', lost_reason: 'suppressed', updated_at: iso(d.now()) }).eq('id', p.id);
           continue;
         }
-        const draft = await draftOutreach(p, d);
-        const next = { ...p, draft_subject: draft.subject, draft_body: draft.body };
+        const persona = await ensurePersona(db, p);
+        const draft = await draftOutreach(p, d, persona);
+        const next = { ...p, sender_persona: persona, draft_subject: draft.subject, draft_body: draft.body };
         const { approvalId } = await d.createApproval(outreachApprovalRequest(next));
         await db.from('marketer_prospect').update({
           status: 'drafted', draft_subject: draft.subject, draft_body: draft.body, drafted_at: iso(d.now()),
@@ -320,7 +326,9 @@ export async function onOutreachDecision(approval, { db = getSupabase(), deps } 
   const nowIso = iso(d.now());
 
   if (approval.decision === 'approved') {
-    const body = String(approval.payload.draftBody || p.draft_body || '').trim();
+    // Keep the prospect's persona sign-off even if Tosin edited the text.
+    const persona = await ensurePersona(db, p);
+    const body = signAsPersona(String(approval.payload.draftBody || p.draft_body || '').trim(), persona) || p.draft_body;
     await db.from('marketer_prospect').update({
       status: 'approved', approved_at: nowIso, draft_body: body, boss_feedback: approval.feedback || null,
       next_attempt_at: null, updated_at: nowIso,
@@ -409,11 +417,15 @@ export async function runSendTick({ db = getSupabase(), deps } = {}) {
       continue;
     }
 
-    const text = `${p.draft_body}\n\n${complianceFooter(p)}`;
-    const res = await d.sendMail({ to: p.contact_email, subject: p.draft_subject, html: toEmailHtml(text) });
+    // Drafts written before personas existed carry the house signature: re-sign.
+    const persona = await ensurePersona(db, p);
+    const signed = signAsPersona(p.draft_body, persona) || p.draft_body;
+    const text = `${signed}\n\n${complianceFooter(p)}`;
+    const cc = outreachCc();
+    const res = await d.sendMail({ to: p.contact_email, cc, subject: p.draft_subject, html: toEmailHtml(text) });
     if (res.ok) {
       const sentAt = iso(d.now());
-      await release({ status: 'sent', sent_at: sentAt, provider_message_id: res.messageId || null, last_error: null, next_attempt_at: null });
+      await release({ status: 'sent', sent_at: sentAt, provider_message_id: res.messageId || null, last_error: null, next_attempt_at: null, draft_body: signed });
       const { error } = await db.from('outbound_send_log').insert({ to_addr: p.contact_email, prospect_id: p.id, sent_at: sentAt });
       if (error) out.errors.push(`send log ${p.id}: ${error.message}`);
       remaining--;
@@ -467,7 +479,7 @@ export function replySentiment(text, category = null) {
   return 'neutral';
 }
 
-export function bookingFollowUp({ name, company, subject }) {
+export function bookingFollowUp({ name, company, subject, persona }) {
   const hello = name ? `Hi ${String(name).split(/\s+/)[0]},` : 'Hello,';
   const body = `${hello}
 
@@ -476,7 +488,7 @@ Thanks for coming back to me. The easiest next step is the free diagnostic sessi
 It takes about 30 minutes. We map where enquiries, follow-ups and admin are costing ${company || 'your team'} time, and you leave with a short written summary whether or not we work together.
 
 If it's easier, reply with two times that work for you this week and I'll send an invite.`;
-  return { subject: /^re:/i.test(String(subject || '')) ? subject : `Re: ${subject || 'your free diagnostic session'}`, body: finalizeEmailDraft(body) };
+  return { subject: /^re:/i.test(String(subject || '')) ? subject : `Re: ${subject || 'your free diagnostic session'}`, body: signAsPersona(body, persona) };
 }
 
 async function findProspectForSender(db, fromAddr) {
@@ -501,7 +513,8 @@ export async function matchProspectReply({ row, payload, category, extracted = {
   const nowIso = iso(d.now());
   const from = normaliseEmail(payload?.from || row?.from_addr);
   const base = { replied_at: nowIso, reply_inbound_id: row?.id || null, reply_sentiment: sentiment, updated_at: nowIso };
-  const result = { matched: true, prospectId: p.id, sentiment };
+  const persona = await ensurePersona(db, p);
+  const result = { matched: true, prospectId: p.id, sentiment, persona };
 
   if (sentiment === 'auto_reply') {
     await db.from('marketer_prospect').update({ reply_sentiment: 'auto_reply', updated_at: nowIso }).eq('id', p.id);
@@ -543,7 +556,7 @@ export async function matchProspectReply({ row, payload, category, extracted = {
       intake: { Source: 'Marketer outreach reply', Sector: p.sector || '—', City: p.city || '—', Website: p.website || p.domain, Reply: excerpt.slice(0, 600) },
     },
   }).catch(() => null);
-  const draft = bookingFollowUp({ name: extracted.senderName, company: p.company_name, subject: payload?.subject || row?.subject });
+  const draft = bookingFollowUp({ name: extracted.senderName, company: p.company_name, subject: payload?.subject || row?.subject, persona });
   return { ...result, leadId, draft };
 }
 

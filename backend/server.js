@@ -3678,7 +3678,7 @@ const server = createServer(async (req, res) => {
       const db = getSupabase();
       if (!db) { err(res, 'Supabase not configured', 503); return; }
       let q = db.from('marketer_prospect')
-        .select('id, domain, company_name, website, market, city, sector, contact_email, contact_source_url, source_url, consent_basis, fit_score, fit_reasons, status, lost_reason, drafted_at, approved_at, sent_at, replied_at, reply_sentiment, lead_id, last_error, created_at, updated_at')
+        .select('id, domain, company_name, website, market, city, sector, sender_persona, contact_email, contact_source_url, source_url, consent_basis, fit_score, fit_reasons, status, lost_reason, drafted_at, approved_at, sent_at, replied_at, reply_sentiment, lead_id, last_error, created_at, updated_at')
         .order('updated_at', { ascending: false })
         .limit(Math.min(200, parseInt(url.searchParams.get('limit') || '50', 10) || 50));
       const st = url.searchParams.get('status');

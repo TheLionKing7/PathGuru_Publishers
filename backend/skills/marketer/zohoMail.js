@@ -90,7 +90,7 @@ export async function listZohoAccounts({ fetchImpl = fetch } = {}) {
  * Send one email. Returns { ok, messageId } or { ok:false, status, error, rateLimited }.
  * Never throws for HTTP errors (the caller decides retry vs park).
  */
-export async function sendZohoMail({ to, subject, html, fetchImpl = fetch }) {
+export async function sendZohoMail({ to, cc = null, subject, html, fetchImpl = fetch }) {
   if (!isZohoConfigured()) return { ok: false, disabled: true, error: `Zoho not configured: ${zohoMissingVars().join(', ')} unset` };
   let token;
   try { token = await getAccessToken({ fetchImpl }); }
@@ -99,7 +99,7 @@ export async function sendZohoMail({ to, subject, html, fetchImpl = fetch }) {
     const res = await fetchImpl(`${mailBase()}/accounts/${encodeURIComponent(env('ZOHO_ACCOUNT_ID'))}/messages`, {
       method: 'POST',
       headers: { Authorization: `Zoho-oauthtoken ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ fromAddress: env('ZOHO_FROM'), toAddress: to, subject, content: html, mailFormat: 'html', askReceipt: 'no' }),
+      body: JSON.stringify({ fromAddress: env('ZOHO_FROM'), toAddress: to, ...(cc ? { ccAddress: cc } : {}), subject, content: html, mailFormat: 'html', askReceipt: 'no' }),
       signal: AbortSignal.timeout(20_000),
     });
     const body = await res.json().catch(() => ({}));
