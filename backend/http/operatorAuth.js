@@ -241,6 +241,7 @@ const PUBLIC_EXACT = new Set([
   '/api/newsletter/subscribe',
   '/api/newsletter/unsubscribe',
   '/api/nps/respond',
+  '/api/marketer/unsubscribe', // opt-out link in Marketer outreach; HMAC token per prospect
   // Third-party callbacks. These carry their own verification and are called
   // by Meta / Calendly / the ERP, none of which can hold a cookie.
   '/api/webhooks/whatsapp',

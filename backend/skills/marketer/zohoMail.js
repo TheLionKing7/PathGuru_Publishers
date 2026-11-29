@@ -1,0 +1,115 @@
+/**
+ * Zoho Mail API sender (OAuth 2.0 refresh-token flow)
+ * ===================================================
+ * Sends Marketer outreach from ZOHO_FROM (enquiries@digitafusion.com) through
+ * the Zoho Mail REST API. Stays DISABLED until every required env var exists:
+ *
+ *   ZOHO_CLIENT_ID       Self Client → Client Secret tab
+ *   ZOHO_CLIENT_SECRET   Self Client → Client Secret tab
+ *   ZOHO_REFRESH_TOKEN   from exchanging a Self Client grant code
+ *                        (scopes: ZohoMail.messages.CREATE,ZohoMail.accounts.READ)
+ *   ZOHO_ACCOUNT_ID      numeric Zoho Mail accountId (GET /api/marketer/zoho/accounts)
+ *   ZOHO_FROM            enquiries@digitafusion.com
+ *   ZOHO_DATA_CENTER     com | eu | in | com.au | jp | ca | sa | uk  (default com)
+ *
+ * Access tokens last 1 h; we cache one in memory and refresh 60 s early.
+ * Nothing here decides WHETHER to send — that is the Marketer's job (approval,
+ * suppression, daily cap). This module only knows HOW.
+ */
+
+const DC_DOMAINS = {
+  com: 'zoho.com', us: 'zoho.com', eu: 'zoho.eu', in: 'zoho.in', 'com.au': 'zoho.com.au', au: 'zoho.com.au',
+  jp: 'zoho.jp', ca: 'zohocloud.ca', sa: 'zoho.sa', uk: 'zoho.uk', cn: 'zoho.com.cn', 'com.cn': 'zoho.com.cn',
+};
+
+function env(k) { return String(process.env[k] || '').trim(); }
+
+export const ZOHO_REQUIRED_VARS = ['ZOHO_CLIENT_ID', 'ZOHO_CLIENT_SECRET', 'ZOHO_REFRESH_TOKEN', 'ZOHO_ACCOUNT_ID', 'ZOHO_FROM'];
+
+export function zohoMissingVars({ requireAccount = true } = {}) {
+  return ZOHO_REQUIRED_VARS.filter((k) => (requireAccount || k !== 'ZOHO_ACCOUNT_ID') && !env(k));
+}
+
+export function isZohoConfigured() {
+  return zohoMissingVars().length === 0;
+}
+
+export function zohoDomain(dc = env('ZOHO_DATA_CENTER') || 'com') {
+  const key = dc.toLowerCase().replace(/^\./, '');
+  if (DC_DOMAINS[key]) return DC_DOMAINS[key];
+  if (/^zoho(cloud)?\.[a-z.]+$/.test(key)) return key;  // allow "zoho.eu" verbatim
+  throw new Error(`Unknown ZOHO_DATA_CENTER "${dc}" — use com, eu, in, com.au, jp, ca, sa or uk`);
+}
+
+let _token = null; // { value, expiresAt }
+
+export function _resetZohoToken() { _token = null; }
+
+async function getAccessToken({ fetchImpl = fetch, now = Date.now() } = {}) {
+  if (_token && _token.expiresAt - 60_000 > now) return _token.value;
+  const missing = zohoMissingVars({ requireAccount: false });
+  if (missing.length) throw new Error(`Zoho not configured: ${missing.join(', ')} unset`);
+  const qs = new URLSearchParams({
+    refresh_token: env('ZOHO_REFRESH_TOKEN'),
+    client_id:     env('ZOHO_CLIENT_ID'),
+    client_secret: env('ZOHO_CLIENT_SECRET'),
+    grant_type:    'refresh_token',
+  });
+  const res = await fetchImpl(`https://accounts.${zohoDomain()}/oauth/v2/token?${qs}`, {
+    method: 'POST', signal: AbortSignal.timeout(15_000),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || !body.access_token) {
+    // Never echo the request (it carries the secret); Zoho's error code is enough.
+    throw new Error(`Zoho token refresh failed (${res.status}): ${body.error || 'no access_token'}`);
+  }
+  _token = { value: body.access_token, expiresAt: now + (Number(body.expires_in) || 3600) * 1000 };
+  return _token.value;
+}
+
+function mailBase() { return `https://mail.${zohoDomain()}/api`; }
+
+/** List the mailboxes this token can see — how Tosin finds ZOHO_ACCOUNT_ID. */
+export async function listZohoAccounts({ fetchImpl = fetch } = {}) {
+  const token = await getAccessToken({ fetchImpl });
+  const res = await fetchImpl(`${mailBase()}/accounts`, {
+    headers: { Authorization: `Zoho-oauthtoken ${token}`, Accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`Zoho accounts lookup failed (${res.status})`);
+  return (body.data || []).map((a) => ({
+    accountId:   String(a.accountId ?? ''),
+    displayName: a.displayName || a.accountDisplayName || null,
+    primaryEmail: a.primaryEmailAddress || a.incomingUserName || null,
+    sendAddresses: (a.sendMailDetails || []).map((s) => s.fromAddress).filter(Boolean),
+  }));
+}
+
+/**
+ * Send one email. Returns { ok, messageId } or { ok:false, status, error, rateLimited }.
+ * Never throws for HTTP errors (the caller decides retry vs park).
+ */
+export async function sendZohoMail({ to, subject, html, fetchImpl = fetch }) {
+  if (!isZohoConfigured()) return { ok: false, disabled: true, error: `Zoho not configured: ${zohoMissingVars().join(', ')} unset` };
+  let token;
+  try { token = await getAccessToken({ fetchImpl }); }
+  catch (e) { return { ok: false, status: 0, error: e.message }; }
+  try {
+    const res = await fetchImpl(`${mailBase()}/accounts/${encodeURIComponent(env('ZOHO_ACCOUNT_ID'))}/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Zoho-oauthtoken ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ fromAddress: env('ZOHO_FROM'), toAddress: to, subject, content: html, mailFormat: 'html', askReceipt: 'no' }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 401) _token = null; // force a refresh next time
+    if (!res.ok || (body.status && Number(body.status.code) >= 400)) {
+      const status = res.ok ? Number(body.status.code) : res.status;
+      return { ok: false, status, rateLimited: status === 429, error: `Zoho send failed (${status}): ${body.status?.description || body.data?.errorCode || 'error'}` };
+    }
+    return { ok: true, messageId: body.data?.messageId ? String(body.data.messageId) : null };
+  } catch (e) {
+    return { ok: false, status: 0, error: `Zoho send error: ${e.message}` };
+  }
+}
