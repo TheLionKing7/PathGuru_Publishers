@@ -723,7 +723,8 @@ If their answer reveals something significant (a constraint, an opportunity, a r
       sourceUrl,
       intake:     intakeData,
       sessionId,
-    }).catch(() => null);
+      leadId:     leadRecord?.id || null,
+    }).catch((e) => { console.warn('[Assistant] Notion lead sync failed:', e.message); return null; });
 
     // Also create a client project record in Notion
     if (score >= 3) {
@@ -864,7 +865,8 @@ If their answer reveals something significant (a constraint, an opportunity, a r
         sourceUrl,
         intake:    leadState.intake?.answers || {},
         sessionId,
-      }).catch(() => null);
+        leadId:    data.id || null,
+      }).catch((e) => console.warn('[Assistant] Notion lead sync failed:', e.message));
     }
 
     // Notify team — immediate push for qualified leads (score ≥ 4)

@@ -3920,6 +3920,30 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // GET /api/agents/notion/health — read-only: each configured DB, client call stats, mirror health
+  if (req.method === 'GET' && path === '/api/agents/notion/health') {
+    try {
+      const { probeNotionDatabases, checkNotionSyncHealth } = await import('./skills/notionSync.js');
+      const { getNotionClientStats } = await import('./notionClient.js');
+      const [databases, sync] = await Promise.all([probeNotionDatabases(), checkNotionSyncHealth()]);
+      json(res, { configured: Boolean(process.env.NOTION_API_KEY), databases, client: getNotionClientStats(), sync });
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // POST /api/agents/notion/sync — enqueue a Notion mirror pass now (Nexus, job runner)
+  if (req.method === 'POST' && path === '/api/agents/notion/sync') {
+    try {
+      const { enqueueAgentJob } = await import('./skills/jobRunner.js');
+      const taskId = await enqueueAgentJob({
+        agentId: 'nexus', createdBy: 'tosin', type: 'notion_sync', priority: 3, maxAttempts: 1,
+        title: 'Notion sync — manual', input: { action: 'notion_sync' },
+      });
+      json(res, { ok: Boolean(taskId), taskId });
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
   // POST /api/agents/nexus/sync-notion — push CEO dashboard to Notion
   if (req.method === 'POST' && path === '/api/agents/nexus/sync-notion') {
     try {
@@ -5155,6 +5179,16 @@ async function startup() {
       await AGENTS.nexus.processOrchestrationCampaigns();
     } catch (e) { console.warn('[Nexus Campaign] step processor error:', e.message); }
   }, 15 * 60 * 1000);
+  // Notion oversight board — Nexus mirrors Supabase -> Notion via the job runner,
+  // one job per 15-minute slot (no-op until NOTION_API_KEY is set).
+  const kickNotionSync = async () => {
+    try {
+      const { scheduleNotionSync } = await import('./skills/notionSync.js');
+      await scheduleNotionSync();
+    } catch (e) { console.warn('[NotionSync] schedule error:', e.message); }
+  };
+  setInterval(kickNotionSync, 15 * 60 * 1000);
+  setTimeout(kickNotionSync, 60 * 1000);
   // Content commissions whose draft failed (e.g. a 429) retry on backoff — every 10 min
   setInterval(async () => {
     try {
