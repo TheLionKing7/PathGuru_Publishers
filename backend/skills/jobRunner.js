@@ -192,7 +192,13 @@ export async function runClaimedJob(row, {
     }, o.heartbeatMs);
     heartbeat.unref?.();
 
-    let result = await withTimeout(Promise.resolve(agent.execute(buildExecutePayload(row))), o.timeoutMs);
+    const payload = buildExecutePayload(row);
+    // Ops-room turns run AS this agent (its persona, its job row) but through the
+    // ops-room module, so every agent can take part without its own handler.
+    const work = String(payload.action || '').startsWith('ops_room_')
+      ? import('./opsRoom/opsRoom.js').then((m) => m.executeOpsJob({ agentId, payload, db }))
+      : Promise.resolve(agent.execute(payload));
+    let result = await withTimeout(work, o.timeoutMs);
     if (result && result.type === 'unknown_action') {
       throw new PermanentJobError(result.error || `unknown action: ${result.action}`);
     }

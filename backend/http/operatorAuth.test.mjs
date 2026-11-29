@@ -59,7 +59,8 @@ for (const p of mustBePublic) t(`public: ${p}`, A.isPublicPath(p));
 
 const mustBeGated = ['/api/frictioniq/sessions','/api/frictioniq/session','/api/clients','/api/invoices',
   '/api/purchases','/api/agents/leads','/api/shop/orders','/api/blog','/api/posts','/api/engagements',
-  '/api/funnel/capture','/api/media/upload','/api/agents/nexus/orchestrate','/api/webhooks/slack/extra'];
+  '/api/funnel/capture','/api/media/upload','/api/agents/nexus/orchestrate','/api/webhooks/slack/extra',
+  '/api/ops/status','/api/ops/briefs','/api/ops/briefs/00000000-0000-4000-8000-000000000000','/api/ops/briefs/00000000-0000-4000-8000-000000000000/cancel'];
 for (const p of mustBeGated) t(`gated: ${p}`, !A.isPublicPath(p));
 
 console.log('— refusal context —');

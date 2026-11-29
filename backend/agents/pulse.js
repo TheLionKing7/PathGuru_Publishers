@@ -205,6 +205,13 @@ export class Pulse extends AgentBase {
       this._markAlerted('engagementRetune');
     }
 
+    // ── Ops room: resume/alert stuck briefs, close finished ones, remind on signatures ──
+    try {
+      const { sweepOpsRoom } = await import('../skills/opsRoom/opsRoom.js');
+      const ops = await sweepOpsRoom();
+      if (ops.resumed || ops.alerted || ops.finished || ops.reminded) console.log('[Pulse] ops room sweep', JSON.stringify(ops));
+    } catch (e) { console.warn('[Pulse] ops room sweep error:', e.message); }
+
     console.log(`[Pulse] Sweep complete — health: ${report.health}, alerts: ${alerts.length}, dispatched: ${dispatchResult.dispatched}`);
     return report;
   }

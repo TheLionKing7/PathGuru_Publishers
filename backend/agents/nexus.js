@@ -113,7 +113,13 @@ async function appendMarketerStatus(briefing) {
   try {
     const { getMarketerStatus, formatMarketerStatusLine } = await import('../skills/marketer/marketer.js');
     const line = formatMarketerStatusLine(await getMarketerStatus());
-    return `${String(briefing || '').trim()}\n\n📈 ${line}`;
+    let ops = null;
+    try {
+      const { getOpsRoomStatus, formatOpsRoomLine } = await import('../skills/opsRoom/opsRoom.js');
+      ops = formatOpsRoomLine(await getOpsRoomStatus());
+    } catch { ops = null; }
+    // Same block as the Marketer line so the WhatsApp summary keeps both.
+    return `${String(briefing || '').trim()}\n\n📈 ${line}${ops ? `\n🧭 ${ops}` : ''}`;
   } catch (e) {
     console.warn('[Nexus] marketer status unavailable for briefing:', e.message);
     return briefing;
