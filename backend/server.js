@@ -83,7 +83,7 @@ import {
 import { verifyCronAuth, cronAuthFail, isCronAuthRequired, isCronOpenForDev } from './http/cronAuth.js';
 import { applySecurityHeaders } from './http/securityHeaders.js';
 import {
-  applyCors, isPublicPath, verifyOperator, operatorAuthFail,
+  applyCors, verifyOperator, operatorGate, outboundOrOperator, verifyCalendlySignature,
   isOperatorAuthConfigured, checkPassword, issueSession,
   setSessionCookie, clearSessionCookie, logOperatorAuthStatus,
 } from './http/operatorAuth.js';
@@ -306,9 +306,7 @@ const server = createServer(async (req, res) => {
    * caller is authorised, which is the only assumption that stays true as the
    * file grows.
    */
-  if (!isPublicPath(path)) {
-    if (!verifyOperator(req)) { operatorAuthFail(res, err, req.method, path); return; }
-  }
+  if (!operatorGate(req, res, path, err)) return;
 
   /* ── Auth routes ─────────────────────────────────────────────────────── */
 
@@ -2490,9 +2488,16 @@ const server = createServer(async (req, res) => {
   // POST /api/bookings/calendly-webhook — legacy Calendly webhook. The canonical
   // handler is DigiFusion's /api/booking/calendly; this mirror writes the same
   // single `booking` table so a webhook still pointed here keeps working.
+  // Requires Calendly's signature (CALENDLY_WEBHOOK_SIGNING_KEY) or an operator.
   if (req.method === 'POST' && path === '/api/bookings/calendly-webhook') {
     try {
-      const body = await readBody(req);
+      const raw = (await readRawBody(req)).toString('utf8');
+      if (!verifyOperator(req) && !verifyCalendlySignature(raw, req.headers['calendly-webhook-signature'])) {
+        err(res, 'Invalid Calendly signature', 401);
+        return;
+      }
+      let body;
+      try { body = JSON.parse(raw || '{}'); } catch { err(res, 'Invalid JSON body', 400); return; }
       const db = getSupabase();
       if (db && body.event === 'invitee.created') {
         const inv = body.payload?.invitee || {};
@@ -2904,18 +2909,18 @@ const server = createServer(async (req, res) => {
   }
 
   // ── GET /api/outbound/approved — approved drafts not yet sent (Make polls) ──
-  // Behind the operator gate (non-public /api/* path) plus the INBOUND_WEBHOOK_SECRET
-  // HMAC. Signature binds "<timestamp>.<method>.<path>".
+  // Public at the gate; the handler requires Make's credential (INBOUND_WEBHOOK_SECRET
+  // HMAC binding "<timestamp>.<method>.<path>", or MAKE_OUTBOUND_TOKEN) OR an operator.
   if (req.method === 'GET' && path === '/api/outbound/approved') {
     try {
       const { verifyOutboundAuth, listApprovedDrafts, normaliseAddress } = await import('./skills/inboundEmail.js');
-      if (!verifyOutboundAuth({
+      if (!outboundOrOperator(req, verifyOutboundAuth({
         timestamp: req.headers['x-timestamp'],
         signature: req.headers['x-signature'],
         method: 'GET',
         path,
         authorization: req.headers['authorization'],
-      })) { err(res, 'Unauthorized', 401); return; }
+      }))) { err(res, 'Unauthorized', 401); return; }
 
       // EMAIL_TRANSPORT=zoho: the backend sends approved drafts itself, so Make
       // gets an empty list and can never send the same draft a second time.
@@ -2947,13 +2952,13 @@ const server = createServer(async (req, res) => {
   if (req.method === 'POST' && /^\/api\/outbound\/[^/]+\/sent$/.test(path)) {
     try {
       const { verifyOutboundAuth, markInboundSent } = await import('./skills/inboundEmail.js');
-      if (!verifyOutboundAuth({
+      if (!outboundOrOperator(req, verifyOutboundAuth({
         timestamp: req.headers['x-timestamp'],
         signature: req.headers['x-signature'],
         method: 'POST',
         path,
         authorization: req.headers['authorization'],
-      })) { err(res, 'Unauthorized', 401); return; }
+      }))) { err(res, 'Unauthorized', 401); return; }
 
       const id  = decodeURIComponent(path.split('/')[3]);
       const raw = await readRawBody(req);
@@ -3224,6 +3229,8 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // Operator only (deny-by-default gate): it marks invoices paid and has no
+  // signature of its own. An ERP integration calls it with the operator bearer token.
   if (req.method === 'POST' && path === '/api/webhooks/erp') {
     try {
       const body = await readBody(req);

@@ -244,26 +244,74 @@ const PUBLIC_EXACT = new Set([
   '/api/marketer/unsubscribe', // opt-out link in Marketer outreach; HMAC token per prospect
   // Third-party callbacks. These carry their own verification and are called
   // by Meta / Calendly / the ERP, none of which can hold a cookie.
-  '/api/webhooks/whatsapp',
+  '/api/webhooks/whatsapp',     // X-Twilio-Signature (TWILIO_AUTH_TOKEN), fails closed
   '/api/webhooks/whatsapp/',
-  '/api/webhooks/erp',
-  '/api/webhooks/inbound-email',
+  // '/api/webhooks/erp' is NOT public: it marks invoices paid and had no
+  // verification of its own. An ERP caller uses the operator bearer token.
+  '/api/webhooks/inbound-email', // HMAC (INBOUND_WEBHOOK_SECRET), fails closed
   '/api/webhooks/slack',
-  '/api/queue/drain',
-  // Outbound Make routes self-authenticate (HMAC or bearer) via verifyOutboundAuth.
+  '/api/queue/drain',            // HMAC (INBOUND_WEBHOOK_SECRET) from the Cloudflare Worker, fails closed
+  // Make fallback routes: the handler requires the Make credential (HMAC or
+  // MAKE_OUTBOUND_TOKEN bearer) OR an operator session — see outboundOrOperator.
   '/api/outbound/approved',
+  // Calendly-Webhook-Signature (CALENDLY_WEBHOOK_SIGNING_KEY) OR an operator;
+  // fails closed when the key is unset. It used to accept anything.
   '/api/bookings/calendly-webhook',
 ]);
 
 const PUBLIC_PREFIXES = [
   '/api/cron/',      // gated separately by cronAuth.js — see the header note
-  '/api/outbound/',  // /api/outbound/:id/sent self-authenticates via verifyOutboundAuth
+];
+
+// Exact shapes only. The old '/api/outbound/' PREFIX made every future
+// /api/outbound/* route public by accident; now only this one is.
+const PUBLIC_PATTERNS = [
+  /^\/api\/outbound\/[^/]+\/sent$/,   // Make marks a draft sent — Make credential OR operator
 ];
 
 export function isPublicPath(path) {
   if (!path.startsWith('/api/')) return true;   // static assets and the webapp shell
   if (PUBLIC_EXACT.has(path)) return true;
-  return PUBLIC_PREFIXES.some((p) => path.startsWith(p));
+  if (PUBLIC_PREFIXES.some((p) => path.startsWith(p))) return true;
+  return PUBLIC_PATTERNS.some((re) => re.test(path));
+}
+
+/* ── Self-authenticating public routes ─────────────────────────────────── */
+
+/**
+ * Make's outbound fallback: its existing credential (verified by the caller's
+ * verifyOutboundAuth — HMAC or MAKE_OUTBOUND_TOKEN) OR an operator session.
+ */
+export function outboundOrOperator(req, makeAuthOk) {
+  return Boolean(makeAuthOk) || verifyOperator(req);
+}
+
+/**
+ * Calendly webhook signature: header `t=<unix>,v1=<hex>`, HMAC-SHA256 of
+ * `<t>.<rawBody>` with CALENDLY_WEBHOOK_SIGNING_KEY, at most 5 minutes old.
+ * Fails closed when the key is unset.
+ */
+export function verifyCalendlySignature(rawBody, header, { nowMs = Date.now(), key = process.env.CALENDLY_WEBHOOK_SIGNING_KEY } = {}) {
+  const secret = String(key || '').trim();
+  if (!secret || !header) return false;
+  const parts = Object.fromEntries(String(header).split(',').map((kv) => {
+    const i = kv.indexOf('=');
+    return [kv.slice(0, i).trim(), kv.slice(i + 1).trim()];
+  }));
+  const ts = Number(parts.t);
+  if (!parts.v1 || !Number.isFinite(ts) || Math.abs(nowMs / 1000 - ts) > 300) return false;
+  const expected = createHmac('sha256', secret).update(`${parts.t}.${rawBody}`).digest('hex');
+  return safeEqual(expected, parts.v1);
+}
+
+/**
+ * The deny-by-default gate server.js runs before every handler. Returns true
+ * when the request may continue; otherwise it has already answered 401/503.
+ */
+export function operatorGate(req, res, path, errFn) {
+  if (isPublicPath(path) || verifyOperator(req)) return true;
+  operatorAuthFail(res, errFn, req.method, path);
+  return false;
 }
 
 export function operatorAuthFail(res, errFn, method = 'UNKNOWN', path = 'UNKNOWN') {
