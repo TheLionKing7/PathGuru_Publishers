@@ -27,6 +27,11 @@ const NEVER_LOCAL = /^(no-?reply|do-?not-?reply|abuse|postmaster|hostmaster|webm
 
 const FREEMAIL = /(^|\.)(gmail|yahoo|ymail|hotmail|outlook|live|aol|icloud|proton|protonmail|gmx|zoho|mail|yandex)\.[a-z.]+$/;
 
+/** True for consumer mailbox domains (gmail.com, yahoo.co.uk …). */
+export function isFreemail(domain) {
+  return FREEMAIL.test(String(domain || '').toLowerCase());
+}
+
 export function normaliseEmail(e) {
   const m = String(e || '').trim().toLowerCase().match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/);
   return m ? m[0].replace(/\.+$/, '') : null;
