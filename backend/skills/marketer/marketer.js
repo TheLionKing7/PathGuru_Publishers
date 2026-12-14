@@ -23,7 +23,7 @@ import { countWords } from '../inboundEmailPipeline.js';
 import { computeBackoffMs } from '../retryPolicy.js';
 import { touchAgent } from '../agentActivity.js';
 import {
-  loadConfig, ensureGoLive, dailyCap, lagosDayStartIso, utcDate, inSendWindow, isMarketerEnabled, DAY_MS,
+  loadConfig, ensureGoLive, dailyCap, lagosDayStartIso, utcDate, inSendWindow, isMarketerEnabled, DAY_MS, campaignFor,
 } from './config.js';
 import { buildQueries, pickQueries, candidatesFromResults, tavilySearch, findPublicContact } from './discovery.js';
 import {
@@ -52,6 +52,7 @@ function defaultDeps() {
     },
     createApproval: async (args) => (await import('../approvalGate.js')).createApprovalRequest(args),
     sendMail: async (args) => (await import('./zohoMail.js')).sendZohoMail(args),
+    replyMail: async (args) => (await import('./zohoMail.js')).replyZohoMail(args),
     senderReady: async () => (await import('./zohoMail.js')).isZohoConfigured(),
     enqueue: async (args) => (await import('../jobRunner.js')).enqueueAgentJob(args),
     paused: async (db) => (await import('../systemFlags.js')).isPaused({ db }),
@@ -67,7 +68,7 @@ function defaultDeps() {
   };
 }
 
-function withDeps(deps) { return { ...defaultDeps(), ...(deps || {}) }; }
+export function withDeps(deps) { return { ...defaultDeps(), ...(deps || {}) }; }
 
 function parseJson(raw) {
   try {
@@ -380,7 +381,7 @@ export async function runSendTick({ db = getSupabase(), deps } = {}) {
   if (!(await d.senderReady())) return { ...out, skipped: 'sender not configured (ZOHO_*)' };
 
   const now = d.now();
-  const { limits } = await loadConfig(db);
+  const { limits, campaigns } = await loadConfig(db);
   const cap = dailyCap(limits, now);
   let remaining = cap - await sentTodayCount(db, now);
   out.cap = cap;
@@ -389,12 +390,26 @@ export async function runSendTick({ db = getSupabase(), deps } = {}) {
   await db.from('marketer_prospect').update({ send_claimed_at: null })
     .eq('status', 'approved').lt('send_claimed_at', iso(now - STALE_CLAIM_MS));
 
+  // Follow-ups go first (warm contacts), under the same daily cap and campaign limits.
+  const seq = await import('./sequence.js');
+  const counter = seq.makeCampaignCounter(db, campaigns, now);
+  out.followups = 0;
+  try {
+    const f = await seq.sendDueFollowups({ db, d, now, remaining, campaigns, counter });
+    out.followups = f.sent; out.sent += f.sent; out.deferred += f.deferred; out.blocked += f.blocked;
+    out.errors.push(...f.errors);
+    remaining = f.remaining;
+    if (f.rateLimited || f.skipped === 'sender not configured') return { ...out, ...(f.skipped ? { skipped: f.skipped } : {}) };
+    if (remaining <= 0) return { ...out, skipped: 'daily cap reached' };
+  } catch (e) { out.errors.push(`follow-ups: ${e.message}`); }
+
   const queue = await rows(db.from('marketer_prospect').select('*').eq('status', 'approved').is('send_claimed_at', null)
     .or(`next_attempt_at.is.null,next_attempt_at.lte.${iso(now)}`).order('approved_at', { ascending: true }).limit(remaining * 3));
 
   for (const p of queue) {
     if (remaining <= 0) break;
     if (!inSendWindow(p.market, now)) continue;
+    if (await seq.campaignHold(p, campaigns, counter, now)) continue;
     const claimed = await rows(db.from('marketer_prospect').update({ send_claimed_at: iso(d.now()) })
       .eq('id', p.id).eq('status', 'approved').is('send_claimed_at', null).select('id'));
     if (!claimed.length) continue;
@@ -430,6 +445,7 @@ export async function runSendTick({ db = getSupabase(), deps } = {}) {
       if (error) out.errors.push(`send log ${p.id}: ${error.message}`);
       remaining--;
       out.sent++;
+      const camp = campaignFor(p, campaigns); if (camp) await counter.bump(camp.name);
       continue;
     }
     if (res.disabled) { await release({}); out.skipped = 'sender not configured'; break; }
@@ -517,9 +533,13 @@ export async function matchProspectReply({ row, payload, category, extracted = {
   const result = { matched: true, prospectId: p.id, sentiment, persona };
 
   if (sentiment === 'auto_reply') {
+    // An out-of-office is not an answer: the follow-up sequence carries on.
     await db.from('marketer_prospect').update({ reply_sentiment: 'auto_reply', updated_at: nowIso }).eq('id', p.id);
     return { ...result, skipDraft: true };
   }
+  // A real reply (any kind) ends the sequence and cancels waiting follow-ups.
+  const { stopSequence } = await import('./sequence.js');
+  await stopSequence(db, p.id, sentiment === 'unsubscribe' ? 'unsubscribed' : sentiment === 'negative' ? 'declined' : 'replied', { now: d.now() });
   if (sentiment === 'unsubscribe' || sentiment === 'negative') {
     await suppress(db, from, { reason: sentiment === 'unsubscribe' ? 'opt_out' : 'declined', source: 'reply' });
     if (from !== p.contact_email && p.contact_email) await suppress(db, p.contact_email, { reason: 'opt_out_via_colleague', source: 'reply' });
@@ -571,6 +591,8 @@ export async function setProspectOutcome(id, outcome, { note = '', db = getSupab
   const { data: p } = await db.from('marketer_prospect').select('*').eq('id', id).maybeSingle();
   if (!p) return { ok: false, error: 'prospect not found' };
   const nowIso = iso(d.now());
+  const { stopSequence } = await import('./sequence.js');
+  await stopSequence(db, id, outcome, { now: d.now() });
   if (outcome === 'lost') {
     await db.from('marketer_prospect').update({ status: 'lost', lost_reason: note || 'marked lost', updated_at: nowIso }).eq('id', id);
     return { ok: true, status: 'lost' };
@@ -605,6 +627,8 @@ export async function unsubscribeProspect(prospectId, token, { db = getSupabase(
   const { data: p } = await db.from('marketer_prospect').select('id, contact_email, status').eq('id', prospectId).maybeSingle();
   if (!p) return { ok: true }; // nothing to do, don't leak existence
   if (p.contact_email) await suppress(db, p.contact_email, { reason: 'opt_out', source: 'link' });
+  const { stopSequence } = await import('./sequence.js');
+  await stopSequence(db, prospectId, 'unsubscribed');
   if (!['won'].includes(p.status)) {
     await db.from('marketer_prospect').update({ status: 'lost', lost_reason: 'opted_out', updated_at: new Date().toISOString() }).eq('id', prospectId);
   }
@@ -630,13 +654,18 @@ export async function getMarketerStatus({ db = getSupabase(), deps } = {}) {
     count(db.from('marketer_prospect').select('id').eq('status', 'won')),
     count(db.from('marketer_search_log').select('id').eq('run_date', utcDate(now))),
   ]);
+  let followupsPending = 0, followupsQueued = 0;
+  try {
+    followupsPending = await count(db.from('marketer_followup').select('id').eq('status', 'drafted'));
+    followupsQueued = await count(db.from('marketer_followup').select('id').eq('status', 'approved'));
+  } catch { /* migration 0053 not applied yet */ }
   return {
     enabled: isMarketerEnabled(),
     senderReady: await d.senderReady(),
     cap: dailyCap({ ...limits, go_live_at: limits.go_live_at || null }, now),
     goLiveAt: limits.go_live_at || null,
     foundToday, qualified, draftsPending, approvedQueued, sentToday, repliesWeek, positiveWeek, won,
-    searchesToday, searchBudget: limits.tavily_daily_credits ?? null,
+    followupsPending, followupsQueued, searchesToday, searchBudget: limits.tavily_daily_credits ?? null,
   };
 }
 
@@ -644,7 +673,8 @@ export function formatMarketerStatusLine(s) {
   if (!s) return 'Marketer: status unavailable.';
   const state = s.enabled ? (s.senderReady ? 'on' : 'on, sender not connected (Zoho)') : 'off (MARKETER_ENABLED not set)';
   return `Marketer (${state}): ${s.foundToday} prospects found today, ${s.qualified} qualified, ${s.draftsPending} drafts awaiting your approval, ` +
-    `${s.approvedQueued} approved and queued, ${s.sentToday}/${s.cap} sent today, ${s.repliesWeek} replies this week (${s.positiveWeek} positive), ${s.won} won.`;
+    `${s.approvedQueued} approved and queued, ${s.sentToday}/${s.cap} sent today, ${s.repliesWeek} replies this week (${s.positiveWeek} positive), ${s.won} won.` +
+    (s.followupsPending || s.followupsQueued ? ` Follow-ups: ${s.followupsPending || 0} awaiting your approval, ${s.followupsQueued || 0} queued.` : '');
 }
 
 /**

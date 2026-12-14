@@ -134,13 +134,44 @@ export async function replyZohoMail({ messageId, to, cc = null, subject, html, f
 }
 
 /** Newest-first inbox listing (ZohoMail.messages.READ). folderId optional. */
-export async function listZohoMessages({ limit = 50, folderId = env('ZOHO_INBOX_FOLDER_ID') || null, fetchImpl = fetch } = {}) {
+export async function listZohoMessages({ limit = 50, start = 1, folderId = env('ZOHO_INBOX_FOLDER_ID') || null, fetchImpl = fetch } = {}) {
   if (!isZohoConfigured()) return { ok: false, disabled: true, error: 'Zoho not configured' };
   const qs = new URLSearchParams({ limit: String(Math.min(200, Math.max(1, limit))), sortBy: 'date', sortorder: 'false', includeto: 'true' });
+  if (start > 1) qs.set('start', String(start));
   if (folderId) qs.set('folderId', String(folderId));
   const r = await zohoCall(`${accountPath()}/messages/view?${qs}`, { fetchImpl });
   if (!r.ok) return r;
   return { ok: true, messages: Array.isArray(r.data) ? r.data : [] };
+}
+
+/** Folder list (ZohoMail.folders.READ). Used only to find the Sent folder id. */
+export async function listZohoFolders({ fetchImpl = fetch } = {}) {
+  if (!isZohoConfigured()) return { ok: false, disabled: true, error: 'Zoho not configured' };
+  const r = await zohoCall(`${accountPath()}/folders`, { fetchImpl });
+  if (!r.ok) return r;
+  return { ok: true, folders: Array.isArray(r.data) ? r.data : [] };
+}
+
+/**
+ * READ-ONLY listing of the Sent folder (messages the mailbox sent, newest first).
+ * The folder id comes from ZOHO_SENT_FOLDER_ID, an explicit folderId, or the
+ * folder list (needs the ZohoMail.folders.READ scope). Nothing is modified.
+ */
+export async function readZohoSent({ limit = 100, start = 1, folderId = env('ZOHO_SENT_FOLDER_ID') || null, fetchImpl = fetch } = {}) {
+  let id = folderId;
+  if (!id) {
+    const f = await listZohoFolders({ fetchImpl });
+    if (!f.ok) {
+      const scope = isScopeError(f);
+      return { ...f, hint: scope ? 'The refresh token lacks ZohoMail.folders.READ. Add that scope, or set ZOHO_SENT_FOLDER_ID (or pass ?folderId=) to skip the folder lookup.' : undefined };
+    }
+    const sent = f.folders.find((x) => String(x.folderType || '').toLowerCase() === 'sent') || f.folders.find((x) => /^sent/i.test(String(x.folderName || '')));
+    if (!sent) return { ok: false, error: 'No Sent folder found in the folder list' };
+    id = String(sent.folderId);
+  }
+  const m = await listZohoMessages({ limit, start, folderId: id, fetchImpl });
+  if (!m.ok) return { ...m, hint: isScopeError(m) ? 'The refresh token lacks ZohoMail.messages.READ.' : undefined };
+  return { ok: true, folderId: id, messages: m.messages };
 }
 
 /** Full HTML body of one message (ZohoMail.messages.READ). */

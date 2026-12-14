@@ -3817,6 +3817,90 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // POST /api/marketer/import (operator) { rows:[...] | csv:"...", dryRun?:true, defaults?:{sector,source,market,city,mailbox}, batch?:string }
+  // Import prospects. Rows with a sent date are logged as proposals already sent by hand and enter the follow-up
+  // sequence from that date; rows without one become qualified prospects for the normal first-touch draft.
+  // DRY RUN BY DEFAULT: pass "dryRun": false to write. Nothing is ever sent from here.
+  if (req.method === 'POST' && (path === '/api/marketer/import' || path === '/api/marketer/proposals')) {
+    try {
+      const body = await readBody(req);
+      const { importProspects, parseCsv } = await import('./skills/marketer/importProspects.js');
+      const rowsIn = Array.isArray(body.rows) ? body.rows : (typeof body.csv === 'string' ? parseCsv(body.csv) : null);
+      if (!rowsIn) { err(res, 'send "rows" (array of objects) or "csv" (text with a header row)', 400); return; }
+      const out = await importProspects({
+        rows: rowsIn, defaults: body.defaults || {}, batch: body.batch || null,
+        dryRun: body.dryRun !== false, requireSentAt: path === '/api/marketer/proposals',
+      });
+      json(res, out, out.errors?.length && !out.created?.length && !out.linked?.length && !out.dryRun ? 400 : 200);
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // GET /api/marketer/sequence — follow-up sequence status (operator)
+  if (req.method === 'GET' && path === '/api/marketer/sequence') {
+    try {
+      const db = getSupabase();
+      if (!db) { err(res, 'Supabase not configured', 503); return; }
+      const { loadConfig } = await import('./skills/marketer/config.js');
+      const cfg = await loadConfig(db);
+      const f = await db.from('marketer_followup').select('id, prospect_id, step, status, due_at, sent_at, skip_reason, draft_subject').order('created_at', { ascending: false }).limit(Math.min(200, parseInt(url.searchParams.get('limit') || '50', 10) || 50));
+      json(res, { sequence: cfg.sequence, campaigns: cfg.campaigns, followups: f.data || [], note: f.error ? 'apply migration 0053 to enable follow-ups: ' + f.error.message : undefined });
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // POST /api/marketer/followups/run { force? } — draft the follow-ups that are due now (they go to Slack for approval)
+  if (req.method === 'POST' && path === '/api/marketer/followups/run') {
+    try {
+      const body = await readBody(req);
+      const { planFollowups } = await import('./skills/marketer/sequence.js');
+      json(res, await planFollowups({ force: Boolean(body.force) }));
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // POST /api/marketer/bounces/scan { days?:60, apply?:true } — find bounces already in the inbox and suppress hard ones
+  if (req.method === 'POST' && path === '/api/marketer/bounces/scan') {
+    try {
+      const body = await readBody(req);
+      const { scanBounces } = await import('./skills/marketer/bounces.js');
+      json(res, await scanBounces({ days: Math.min(365, Math.max(1, parseInt(body.days, 10) || 60)), apply: body.apply !== false }));
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // POST /api/marketer/approvals/batch { ids?:[...], postCard?:true } — approve a list of Marketer drafts, or post the Slack batch card
+  if (req.method === 'POST' && path === '/api/marketer/approvals/batch') {
+    try {
+      const body = await readBody(req);
+      const bm = await import('./skills/marketer/batchApprove.js');
+      if (body.postCard) { json(res, await bm.postBatchApprovalCard({ min: 1 })); return; }
+      const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+      if (!ids.length) { err(res, 'ids required (or postCard:true)', 400); return; }
+      json(res, await bm.batchApprove({ ids, decidedBy: 'operator-api', surface: 'api' }));
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
+  // GET /api/marketer/zoho/sent?limit=100&start=0&keyword=proposal|school&since=2026-11-01 — READ-ONLY list of the
+  // mailbox's Sent folder, shaped as import rows (operator). Review, then POST them to /api/marketer/proposals.
+  if (req.method === 'GET' && path === '/api/marketer/zoho/sent') {
+    try {
+      const { readZohoSent, zohoMissingVars } = await import('./skills/marketer/zohoMail.js');
+      const { proposalsFromSent } = await import('./skills/marketer/importProspects.js');
+      const missing = zohoMissingVars();
+      if (missing.length) { err(res, 'Set ' + missing.join(', ') + ' first', 400); return; }
+      const sent = await readZohoSent({ limit: Math.min(200, parseInt(url.searchParams.get('limit') || '100', 10) || 100), start: parseInt(url.searchParams.get('start') || '1', 10) || 1, folderId: url.searchParams.get('folderId') || undefined });
+      if (!sent.ok) { err(res, (sent.error || 'could not read the Sent folder') + (sent.hint ? ' — ' + sent.hint : ''), 502); return; }
+      const since = url.searchParams.get('since');
+      json(res, {
+        folderId: sent.folderId, messages: sent.messages.length,
+        rows: proposalsFromSent(sent.messages, { keyword: url.searchParams.get('keyword') || null, mailbox: process.env.ZOHO_FROM || 'enquiries@digitafusion.com', sinceMs: since ? Date.parse(since) : null }),
+      });
+    } catch (e) { err(res, e.message, 500); }
+    return;
+  }
+
   // ── IP Factory ───────────────────────────────────────────────────────────
   if (req.method === 'POST' && path === '/api/ip-factory/synthesize') {
     try {

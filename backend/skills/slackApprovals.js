@@ -63,6 +63,7 @@ function approvalTypeLabel(type) {
     blog_post:           'Blog post',
     content_commission:  'Content commission',
     marketer_outreach:   'Outreach email',
+    marketer_followup:   'Follow-up email',
   };
   return map[type] || 'Approval';
 }
@@ -93,6 +94,16 @@ function buildFactsMarkdown(approvalType, payload) {
       `*Signed by:* ${p.senderPersona || '—'} · *CC:* ${p.cc || 'none'}`,
       `*Subject:* ${p.draftSubject || '—'}`,
       `_Sender identity + opt-out footer is added automatically. Sends in business hours within the daily cap._`,
+    ].join('\n');
+  }
+  if (approvalType === 'marketer_followup') {
+    return [
+      `*Company:* ${p.company || '—'} — ${p.website || '—'}`,
+      `*Follow-up:* ${p.step ?? '—'} of ${p.steps ?? '—'} (day ${p.dueDay ?? '—'}) · first touch ${p.firstTouchSource === 'manual' ? 'sent by hand' : 'by the Marketer'} ${String(p.firstTouchAt || '').slice(0, 10)}`,
+      `*To:* ${p.to || '—'} · *Signed by:* ${p.senderPersona || '—'} · *CC:* ${p.cc || 'none'}`,
+      `*Thread:* ${p.threaded ? 'replies in the original thread' : 'new message (no original id on file)'}`,
+      `*Subject:* ${p.draftSubject || '—'}`,
+      `_Stops automatically if they reply, bounce, unsubscribe or book. Sends in business hours within the daily cap._`,
     ].join('\n');
   }
   if (approvalType === 'content_commission' && p.angle) {
@@ -251,6 +262,24 @@ export async function handleSlackBlockAction(payload) {
     const actionId = action.action_id || '';
     const taskId   = action.value || '';
     if (!taskId) continue;
+
+    // Marketer batch card: one button approves every draft listed on it (owner only when SLACK_OWNER_USER_ID is set).
+    if (actionId === 'approve_batch') {
+      const owner = env('SLACK_OWNER_USER_ID');
+      if (owner && slackUserId !== owner) {
+        results.push({ actionId, handled: false, error: 'owner only' });
+        continue;
+      }
+      const { batchApprove, decodeBatchValue } = await import('./marketer/batchApprove.js');
+      const ids = decodeBatchValue(taskId);
+      const r = await batchApprove({ ids, decidedBy: user, slackUserId, channel });
+      results.push({ actionId, handled: r.approved > 0, approved: r.approved, skipped: r.skipped, failed: r.failed });
+      await rewriteCard({
+        channel, ts, decision: 'Approved', user,
+        note: `Batch approval: ${r.approved} approved${r.skipped ? `, ${r.skipped} already decided` : ''}${r.failed ? `, ${r.failed} failed` : ''}. They send in business hours within the daily cap.`,
+      });
+      continue;
+    }
 
     // Ops-room blueprint card: Sign / Request changes / Reject (owner only, checked inside).
     if (actionId === 'ops_sign' || actionId === 'ops_changes' || actionId === 'ops_reject') {
