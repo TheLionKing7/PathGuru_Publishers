@@ -59,10 +59,21 @@ async function getAccessToken({ fetchImpl = fetch, now = Date.now() } = {}) {
   const res = await fetchImpl(`https://accounts.${zohoDomain()}/oauth/v2/token?${qs}`, {
     method: 'POST', signal: AbortSignal.timeout(15_000),
   });
-  const body = await res.json().catch(() => ({}));
+  let raw = '';
+  let body = {};
+  if (typeof res.text === 'function') {
+    raw = await res.text().catch(() => '');
+    try { body = JSON.parse(raw); } catch { body = {}; }
+  } else {
+    body = await res.json().catch(() => ({}));
+  }
   if (!res.ok || !body.access_token) {
-    // Never echo the request (it carries the secret); Zoho's error code is enough.
-    throw new Error(`Zoho token refresh failed (${res.status}): ${body.error || 'no access_token'}`);
+    // Never echo the request (it carries the secret). Zoho's error code, or the
+    // start of its non-JSON reply (e.g. a rate-limit page), says why.
+    const why = [body.error, body.error_description].filter(Boolean).join(' — ')
+      || raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160)
+      || 'no access_token';
+    throw new Error(`Zoho token refresh failed (${res.status}): ${why}`);
   }
   _token = { value: body.access_token, expiresAt: now + (Number(body.expires_in) || 3600) * 1000 };
   return _token.value;

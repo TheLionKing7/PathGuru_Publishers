@@ -130,6 +130,15 @@ console.log('— Zoho adapter —');
   const rl = await sendZohoMail({ to: 'a@b.ng', subject: 's', html: 'h', fetchImpl: async (u) => u.includes('/oauth/') ? { ok: true, json: async () => ({ access_token: 'AT' }) } : { ok: false, status: 429, json: async () => ({}) } });
   t('429 → rateLimited, no throw', rl.ok === false && rl.rateLimited);
   t('account lookup for setup', (await listZohoAccounts({ fetchImpl }))[0].accountId === '123');
+  _resetZohoToken();
+  const htmlErr = await sendZohoMail({ to: 'a@b.ng', subject: 's', html: 'h', fetchImpl: async (u) => u.includes('/oauth/')
+    ? { ok: false, status: 400, text: async () => '<html><body><h1>Access Denied</h1> too many requests</body></html>' }
+    : { ok: true, json: async () => ({}) } }).catch((e) => ({ thrown: e.message }));
+  const htmlMsg = htmlErr.thrown || htmlErr.error || '';
+  t('token refresh error says why (non-JSON reply), never the secret', /Access Denied too many requests/.test(htmlMsg) && !/refresh_token=|client_secret/.test(htmlMsg));
+  _resetZohoToken();
+  const jsonErr = await sendZohoMail({ to: 'a@b.ng', subject: 's', html: 'h', fetchImpl: async () => ({ ok: true, status: 200, text: async () => '{"error":"invalid_code"}' }) }).catch((e) => ({ thrown: e.message }));
+  t('token refresh JSON error code surfaced', /invalid_code/.test(jsonErr.thrown || jsonErr.error || ''));
   t('data-centre mapping', zohoDomain('com') === 'zoho.com' && zohoDomain('com.au') === 'zoho.com.au' && zohoDomain('ca') === 'zohocloud.ca');
 }
 

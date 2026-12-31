@@ -263,7 +263,32 @@ function roundGuidance(brief, round) {
   return `Final round: converge. State your concrete recommendation for the blueprint: your deliverables, owner, timeline and the risk you'd watch.`;
 }
 
-export function turnPrompt(brief, agentId, round, convo) {
+/** What the firm already runs — so agents build on it instead of reinventing it. */
+export const FIRM_STACK = [
+  'Backend: PathGuru on Render (free) with Supabase as the source of truth; GuruCMS publishes to digitafusion.com.',
+  "Inbound leads: Aria's intake API (POST /api/agents/assistant/intake) writes Supabase leads and scores them — a web form should post there; no Sheets/Make glue needed.",
+  'Email: Zoho Mail (Make is retired). Approvals: Slack. Oversight: the Notion GuruCMS board mirrors Supabase.',
+  "Prospecting: the Marketer's pipeline (marketer_prospect) already holds qualified Lagos businesses.",
+].join('\n');
+
+/** Live pipeline facts for briefs that touch prospects (bizdev / Marketer). Never throws. */
+export async function firmContext(db, brief) {
+  if (!db || !(brief.tracks || []).includes('bizdev')) return '';
+  try {
+    const { data } = await db.from('marketer_prospect').select('company_name, city, sector, fit_score, status')
+      .order('fit_score', { ascending: false }).limit(200);
+    const rows = data || [];
+    if (!rows.length) return 'Marketer pipeline: empty.';
+    const byStatus = {};
+    for (const r of rows) byStatus[r.status || 'unknown'] = (byStatus[r.status || 'unknown'] || 0) + 1;
+    const top = rows.filter((r) => !['lost', 'suppressed', 'won'].includes(r.status)).slice(0, 10)
+      .map((r) => `${r.company_name || '?'} (${[r.sector, r.city].filter(Boolean).join(', ')}; fit ${r.fit_score ?? '?'}; ${r.status})`);
+    return `Marketer pipeline: ${rows.length} prospects (${Object.entries(byStatus).map(([k, v]) => `${v} ${k}`).join(', ')}).`
+      + (top.length ? ` Top open by fit: ${top.join('; ')}.` : '');
+  } catch { return ''; }
+}
+
+export function turnPrompt(brief, agentId, round, convo, context = '') {
   const team = brief.agents.map((id) => `${ROSTER[id].name} — ${ROSTER[id].mandate}`).join('\n');
   return `Ops room brief: "${brief.title}"
 ${clip(brief.brief_text, 2000)}
@@ -272,12 +297,32 @@ Tracks: ${brief.tracks.map((t) => TRACK_LABEL[t]).join(', ')}
 Team on this brief:
 ${team}
 
+What the firm already has:
+${FIRM_STACK}${context ? `\n${context}` : ''}
+
 Conversation so far (oldest first):
 ${convo || '(you are first)'}
 
 ${roundGuidance(brief, round)}
 
-Write ONE Slack message as ${ROSTER[agentId].name}, max 120 words, plain text with Slack *bold* if useful. Speak from your mandate only. If you need a specific colleague to answer something, address them as @Name (at most one). No greeting, no sign-off. Never commit to sending emails, publishing or spending money — those need Tosin's approval. Use free-tier tools only.`;
+Write ONE Slack message as ${ROSTER[agentId].name}, max 120 words, plain text with Slack *bold* if useful. Speak from your mandate only. If you need a specific colleague to answer something, address them as @Name (at most one). No greeting, no sign-off. Use free-tier tools only.
+Add something NEW from your mandate: a decision, number, trade-off or objection nobody has made yet. Do not restate colleagues' points or earlier rounds; if you agree, say so in a few words and move on.
+Do not mention approvals or "until Tosin clears it" — the system already routes every send, publish and spend to him.`;
+}
+
+/**
+ * Models sometimes open with their own label ("*Nova* · Automation:" or
+ * "Nova:"). Strip only the SPEAKER's own name used that way — never an
+ * ordinary bold lead-in ("*Free-tier path*", "*Answer:*") or a colleague
+ * being addressed ("Marketer — bring the list").
+ */
+export function stripSpeakerPrefix(raw, agentId) {
+  const text = String(raw || '');
+  const a = ROSTER[agentId];
+  if (!a) return text;
+  const names = [a.name, a.id].map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const re = new RegExp(`^\\s*\\*{0,2}_?(?:${names})_?\\*{0,2}(?:\\s*[·(][^\\n:]{0,60}?\\)?)?\\s*[:·—–-]\\s*`, 'i');
+  return text.replace(re, '');
 }
 
 async function runTurn(db, d, agentId, p) {
@@ -289,8 +334,8 @@ async function runTurn(db, d, agentId, p) {
   const { data: existing } = await db.from('ops_message').select('id, text').eq('brief_id', brief.id).eq('round', p.round).eq('agent_id', agentId).eq('kind', 'turn').maybeSingle();
   let text = existing?.text;
   if (!existing) {
-    const raw = await ask(db, brief, d, { agentId, prompt: turnPrompt(brief, agentId, p.round, await transcript(db, brief.id)) });
-    text = clip(String(raw || '').replace(/^\s*\*?\*?[A-Z][a-z]+\*?\*?\s*[:·-]\s*/, ''), opsLimits().turnChars) || '(no comment this round)';
+    const raw = await ask(db, brief, d, { agentId, prompt: turnPrompt(brief, agentId, p.round, await transcript(db, brief.id), await firmContext(db, brief)) });
+    text = clip(stripSpeakerPrefix(raw, agentId), opsLimits().turnChars) || '(no comment this round)';
     const saved = await saveMessage(db, { brief_id: brief.id, round: p.round, revision: brief.revision, agent_id: agentId, role: 'agent', kind: 'turn', text });
     if (!saved.duplicate) {
       const posted = await postInThread(brief, agentId, text, d);
