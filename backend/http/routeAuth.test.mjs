@@ -50,6 +50,8 @@ for (const p of [
   '/api/agents/approvals', '/api/agents/leads', '/api/agents/atlas/run',
   '/api/marketer/status', '/api/marketer/prospects', '/api/marketer/run', '/api/marketer/suppress',
   '/api/marketer/prospects/x/outcome', '/api/marketer/zoho/accounts',
+  '/api/marketer/import', '/api/marketer/proposals', '/api/marketer/sequence', '/api/marketer/followups/run',
+  '/api/marketer/bounces/scan', '/api/marketer/approvals/batch', '/api/marketer/zoho/sent',
   '/api/email/transport', '/api/inbound/00000000-0000-4000-8000-000000000000/redraft',
   '/api/webhooks/erp', '/api/outbound/anything-new', '/api/outbound/x/sent/extra',
   '/api/frictioniq/sessions', '/api/invoices', '/api/clients',

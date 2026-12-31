@@ -600,6 +600,18 @@ export class Nexus extends AgentBase {
       };
     }
 
+    // Delivery-failure notice: never a client enquiry. A hard bounce suppresses the address and stops its
+    // follow-up sequence; the message is stored as a rejected notification. Costs no LLM call.
+    try {
+      const { handleBounceEmail } = await import('../skills/marketer/bounces.js');
+      const bounce = await handleBounceEmail({ row, payload });
+      if (bounce.handled) {
+        return { id: row?.id || null, approvalId: null, needsReply: false, classification: 'notification', extracted: { bounce: { kind: bounce.kind, recipients: bounce.recipients } }, draftSubject: null, draftBody: null, bounce };
+      }
+    } catch (e) {
+      console.warn('[Nexus] bounce handling failed:', e.message);
+    }
+
     // Stage 1 — classify + extract.
     const { category, extracted } = await this.classifyInboundEmail(payload);
 

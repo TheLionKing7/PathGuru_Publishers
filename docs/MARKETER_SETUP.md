@@ -62,6 +62,33 @@ Set `MARKETER_ENABLED=1` on Render. After that:
   - Questions get a normal grounded reply draft.
 - **Briefings:** the morning and evening briefings end with a "📈 Marketer:" line showing verified counts.
 
+## 4. Follow-ups, import, bounces, batch approval (migration 0053)
+
+Apply `supabase/0053_marketer_followups.sql` first, then deploy. Until it is applied the new paths skip themselves and first-touch sending is unaffected.
+
+**Follow-up sequence.** After a first touch, the Marketer drafts follow-ups on **day 3, 7 and 14**. The first touch is the Marketer's own send, or the date of a proposal you sent by hand and logged through the import. Every follow-up:
+
+- is drafted by the Marketer and goes to the same Slack approval gate (card label "Follow-up email"). Nothing sends unapproved;
+- replies **in the original thread** (same sender mailbox, same persona signature) with Boroji on CC. If the original message id is not on file, or Zoho can't reply to it, it goes as a new "Re: …" message;
+- counts toward the **daily cap**, the one-per-recipient-per-24h rule, the send windows and the suppression re-check, exactly like a first touch. Follow-ups go out before new first touches;
+- is **skipped, never sent late**: if a step was missed, only the latest due step is drafted, and a step overdue by more than 21 days is dropped.
+
+The sequence **stops** on a reply (an out-of-office auto-reply does not count), a decline, an unsubscribe, a hard bounce, a diagnostic booking (matched by email or domain in `intake_submission.booked_at`), or marking the prospect won/lost. Stopping also cancels waiting follow-up drafts and their Slack cards.
+
+**Auto-send flag (default OFF).** `sequence.auto_send_followups` in `marketer_config` (or `MARKETER_FOLLOWUP_AUTOSEND=1`) skips the approval card and queues follow-ups straight to the sender. Leave it off until you trust the drafts.
+
+**Campaigns (schools).** `marketer_config` key `campaigns` holds per-sector send policy. The default `schools` campaign (prospects whose sector contains "school") sends at most **10 a day, Monday to Thursday, 9:00–11:00 Lagos time**, for first touches and follow-ups alike, inside the global cap. Edit the row to change it; `MARKETER_CAMPAIGNS=off` disables all campaign limits.
+
+**Import and manual proposal logging.** `POST /api/marketer/import` (CSV text or JSON rows; columns `org, contact_name, email, sector, source`, optional `sent_at, mailbox, website, city, market, sender, subject, message_id, notes`). **Dry run by default**: add `"dryRun": false` to write. A row with `sent_at` is a proposal you sent by hand: it is logged as sent, and follow-ups count from that date. A row without one becomes a qualified prospect and gets a normal first-touch draft. `POST /api/marketer/proposals` is the same but requires a date on every row. Duplicates are caught by domain and by email, within the file and against existing prospects; suppressed addresses are never imported; a prospect that already replied is never re-enrolled; an existing prospect with a pending first-touch card is linked to the hand-sent date and the card is cancelled. CLI: `node scripts/import-prospects.mjs file.csv --proposals [--apply]`.
+
+**Reading the Sent folder.** `GET /api/marketer/zoho/sent?limit=100&keyword=proposal|school&since=2026-11-01` lists the mailbox's Sent folder (read-only) already shaped as import rows. Review them, then POST to `/api/marketer/proposals`. It needs the Zoho scope `ZohoMail.messages.READ`, plus `ZohoMail.folders.READ` unless you set `ZOHO_SENT_FOLDER_ID`.
+
+**Bounces.** The inbox poll recognises delivery-failure notices before classification (no LLM call). A **hard** bounce (5.1.x / 5.4.x, user unknown, host not found) suppresses the address, marks the prospect lost ("bounced") and stops its sequence. Soft bounces (mailbox full, temporary), delays and blocks (spam/policy: our reputation, not their address) change nothing and are recorded on the inbound message. `POST /api/marketer/bounces/scan {"days":60,"apply":false}` previews the catch-up over mail already stored; run it with `"apply": true` once after deploy.
+
+**Batch approval.** After the daily run, when two or more Marketer drafts (first touches and follow-ups) are waiting, one Slack summary card is posted with a single **Approve all N** button. The button carries the exact approval ids shown, so a draft that arrives later is never swept in; each is approved through the normal path. If `SLACK_OWNER_USER_ID` is set, only that user can press it. Reject and Edit stay on the individual cards. API fallback: `POST /api/marketer/approvals/batch {"ids":[…]}`, or `{"postCard":true}` to post the card now.
+
+New operator routes: `POST /api/marketer/import`, `POST /api/marketer/proposals`, `GET /api/marketer/sequence`, `POST /api/marketer/followups/run`, `POST /api/marketer/bounces/scan`, `POST /api/marketer/approvals/batch`, `GET /api/marketer/zoho/sent`.
+
 ## Optional knobs
 
 | Env var | Default | Effect |
@@ -73,6 +100,9 @@ Set `MARKETER_ENABLED=1` on Render. After that:
 | `MARKETER_BOOKING_URL` | /agency/booking/start/ai-automation | Link in booking follow-ups |
 | `MARKETER_UNSUBSCRIBE_SECRET` | falls back to CRON_SECRET | HMAC key for opt-out links |
 | `MARKETER_CC` | boroji.hopewell@digitafusion.com | CC on every outreach send (`none` turns it off) |
+| `MARKETER_FOLLOWUP_AUTOSEND` | off | `1` queues follow-ups without an approval card (default: every follow-up needs approval) |
+| `MARKETER_CAMPAIGNS` | on | `off` disables per-sector campaign limits (schools: 10/day, Mon–Thu, 9–11 Lagos) |
+| `ZOHO_SENT_FOLDER_ID` | looked up | Skips the folder lookup when reading the Sent folder |
 
 The ICP and limits are stored in `public.marketer_config` (keys `icp` and `limits`), so you can edit them without a deploy.
 
@@ -82,4 +112,5 @@ The ICP and limits are stored in `public.marketer_config` (keys `icp` and `limit
 - `POST /api/marketer/run`: run now, which still needs `MARKETER_ENABLED=1`
 - `POST /api/marketer/prospects/:id/outcome {"outcome":"won"|"lost","note":"…"}`: a won prospect creates delivery handoff jobs for Nova (AVE phase 1) and Atlas (account plan)
 - `POST /api/marketer/suppress {"value":"name@x.com" | "x.com"}`
+- Follow-ups, import, bounces, batch approval: see section 4
 - Cron, CRON_SECRET only: `GET /api/cron/marketer-run`, `GET /api/cron/marketer-send`

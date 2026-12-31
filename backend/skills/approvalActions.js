@@ -17,6 +17,12 @@ export async function buildReplyAfterApproval(approval) {
     return onOutreachDecision(approval);
   }
 
+  // Marketer follow-up (days 3 / 7 / 14): approve → queue for the capped sender, threaded with the first touch.
+  if (approval.approvalType === 'marketer_followup') {
+    const { onFollowupDecision } = await import('./marketer/sequence.js');
+    return onFollowupDecision(approval);
+  }
+
   // Ops-room external step (email / publish / spend) raised by an agent after sign-off.
   if (approval.approvalType === 'ops_external_action') {
     const { onExternalActionDecision } = await import('./opsRoom/opsRoom.js');
