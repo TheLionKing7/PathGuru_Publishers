@@ -1,12 +1,14 @@
 /**
  * Run:  node backend/aiProviders.test.mjs
  *
- * Provider routing: Grok primary, keyless providers skipped, 429 backoff,
- * 402 cooldown, chain fallback. fetch is stubbed — no network, no real keys.
- * No framework, exits non-zero on failure.
+ * Free LLM router v2: Grok primary, keyless providers skipped, 429 backoff,
+ * 402 cooldown + failover, OpenRouter/Gemini/Groq chain, Ollama gated on
+ * OLLAMA_BASE_URL, paid providers off unless AI_ALLOW_PAID_LLM=1.
+ * fetch is stubbed — no network, no real keys.
  */
 const KEYS = ['XAI_API_KEY','XAI_MODEL','XAI_REASONING_EFFORT','DEEPSEEK_API_KEY','GROQ_API_KEY','CEREBRAS_API_KEY',
-  'GEMINI_API_KEY','CLAUDE_API_KEY','PERPLEXITY_API_KEY','AI_PROVIDER'];
+  'GEMINI_API_KEY','CLAUDE_API_KEY','PERPLEXITY_API_KEY','OPENROUTER_API_KEY','OPENROUTER_MODEL',
+  'OLLAMA_BASE_URL','OLLAMA_MODEL','AI_PROVIDER','AI_ALLOW_PAID_LLM'];
 for (const k of KEYS) delete process.env[k];
 process.env.AI_RETRY_BASE_MS = '1';
 process.env.AI_RETRY_MAX_MS = '5';
@@ -22,9 +24,9 @@ let pass = 0, fail = 0;
 const t = (name, cond) => { cond ? pass++ : fail++; realLog(`  ${cond ? 'PASS' : 'FAIL'} ${name}`); };
 
 const ok = (text = 'hi') => new Response(JSON.stringify({ choices: [{ message: { content: text } }] }), { status: 200 });
-const err = (status, headers = {}) => new Response('{"error":"x"}', { status, headers });
+const geminiOk = (text = 'hi') => new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }), { status: 200 });
+const err = (status, headers = {}, body = '{"error":"x"}') => new Response(body, { status, headers });
 
-/** script: host -> array of Response factories (last repeats). Records requests. */
 let calls;
 function stub(script) {
   calls = [];
@@ -53,13 +55,23 @@ t('baseUrl is api.x.ai/v1', p.baseUrl === 'https://api.x.ai/v1');
 reset({ XAI_API_KEY: 'x', XAI_MODEL: 'grok-4.3' });
 t('XAI_MODEL overrides the model', ai.resolveProvider().model === 'grok-4.3');
 reset({ GROQ_API_KEY: 'g', DEEPSEEK_API_KEY: 'd' });
-t('no XAI key → skips grok, falls to next in chain (groq)', ai.resolveProvider().name === 'groq');
+t('no XAI key → skips grok, falls to next free provider (groq)', ai.resolveProvider().name === 'groq');
 reset({ XAI_API_KEY: 'x', GROQ_API_KEY: 'g', AI_PROVIDER: 'groq' });
 t('AI_PROVIDER pins a different primary', ai.resolveProvider().name === 'groq');
 reset({ XAI_API_KEY: 'x', AI_PROVIDER: 'xai' });
 t('"xai" is an alias for grok', ai.resolveProvider().name === 'grok');
 reset({ XAI_API_KEY: 'x', AI_PROVIDER: 'deepseek' });
-t('AI_PROVIDER naming a keyless provider falls back to grok', ai.resolveProvider().name === 'grok');
+t('AI_PROVIDER naming a paid/disabled provider falls back to grok', ai.resolveProvider().name === 'grok');
+reset({ OPENROUTER_API_KEY: 'or' });
+t('OpenRouter registers when its key is set', ai.resolveProvider().name === 'openrouter');
+reset({ GEMINI_API_KEY: 'gm' });
+t('Gemini registers when its key is set', ai.resolveProvider('gemini').name === 'gemini');
+reset({});
+t('no keys at all → resolveProvider does not throw', ai.resolveProvider() == null || typeof ai.resolveProvider() === 'object');
+reset({ OLLAMA_BASE_URL: 'http://127.0.0.1:11434' });
+t('Ollama registers only when OLLAMA_BASE_URL is set', ai.resolveProvider('ollama')?.name === 'ollama');
+reset({});
+t('Ollama stays disabled without OLLAMA_BASE_URL', ai.resolveProvider('ollama') == null || ai.resolveProvider('ollama')?.name !== 'ollama');
 
 console.log = realLog; realLog('— request shape —'); console.log = (...a) => logs.push(a.join(' '));
 reset({ XAI_API_KEY: 'xk' });
@@ -91,33 +103,51 @@ t('persistent 429 → 1 try + 2 retries, then falls back to groq', out === 'from
 t('429-exhausted provider rests briefly', ai.isProviderResting('grok'));
 t('fallback is logged', logs.some(l => l.includes('served by groq') && l.includes('fallback for grok')));
 
-console.log = realLog; realLog('— 402 cooldown —'); console.log = (...a) => logs.push(a.join(' '));
-reset({ XAI_API_KEY: 'xk', DEEPSEEK_API_KEY: 'd', GROQ_API_KEY: 'g', AI_PROVIDER: 'deepseek' });
-stub({ 'api.deepseek.com': [() => err(402)], 'api.groq.com': [() => ok('groq ok')] });
+console.log = realLog; realLog('— 402 / 429 failover across free chain —'); console.log = (...a) => logs.push(a.join(' '));
+reset({ XAI_API_KEY: 'xk', OPENROUTER_API_KEY: 'or', GEMINI_API_KEY: 'gm', GROQ_API_KEY: 'g' });
+stub({
+  'api.x.ai': [() => err(402)],
+  'openrouter.ai': [() => err(429)],
+  'generativelanguage.googleapis.com': [() => geminiOk('gemini ok')],
+});
 out = await ai.callAiProvider(ai.resolveProvider(), 'p', 's');
-t('402 is not retried (one request) and the chain moves on', calls.filter(c => c.host === 'api.deepseek.com').length === 1 && out !== undefined);
-t('402 provider enters cooldown', ai.isProviderResting('deepseek') && ai.getProviderCooldowns().some(c => c.name === 'deepseek'));
+t('402 on Grok is not retried and failovers down the free chain', calls.filter(c => c.host === 'api.x.ai').length === 1 && out === 'gemini ok');
+t('402 provider enters cooldown', ai.isProviderResting('grok'));
+t('429 OpenRouter failovers onward', ai.isProviderResting('openrouter'));
 calls.length = 0;
-await ai.callAiProvider(ai.resolveProvider('deepseek'), 'p', 's');
-t('next call does not touch the 402 provider', calls.every(c => c.host !== 'api.deepseek.com'));
-t('resolveProvider skips a resting provider', ai.resolveProvider('deepseek').name !== 'deepseek');
+await ai.callAiProvider(ai.resolveProvider('grok'), 'p', 's');
+t('next call does not touch the 402 provider', calls.every(c => c.host !== 'api.x.ai'));
+t('resolveProvider skips a resting provider', ai.resolveProvider('grok').name !== 'grok');
 calls.length = 0;
-await ai.callAiProvider({ name: 'deepseek', apiKey: 'd', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' }, 'p', 's', { fallback: false }).catch(() => {});
-t('fallback:false (health check) still probes a resting provider', calls.some(c => c.host === 'api.deepseek.com'));
-reset({ DEEPSEEK_API_KEY: 'd' });
+await ai.callAiProvider({ name: 'grok', apiKey: 'xk', baseUrl: 'https://api.x.ai/v1', model: 'grok-4.7' }, 'p', 's', { fallback: false }).catch(() => {});
+t('fallback:false (health check) still probes a resting provider', calls.some(c => c.host === 'api.x.ai'));
+reset({ XAI_API_KEY: 'xk' });
 process.env.AI_CREDIT_COOLDOWN_MS = '20';
-stub({ 'api.deepseek.com': [() => err(402), () => ok('topped up')] });
+stub({ 'api.x.ai': [() => err(402), () => ok('topped up')] });
 await ai.callAiProvider(ai.resolveProvider(), 'p', 's').catch(() => {});
 await new Promise(r => setTimeout(r, 40));
 out = await ai.callAiProvider(ai.resolveProvider(), 'p', 's');
-t('cooldown expires and the provider is used again', out === 'topped up' && !ai.isProviderResting('deepseek'));
+t('cooldown expires and the provider is used again', out === 'topped up' && !ai.isProviderResting('grok'));
 delete process.env.AI_CREDIT_COOLDOWN_MS;
 
-console.log = realLog; realLog('— chain —'); console.log = (...a) => logs.push(a.join(' '));
-reset({ XAI_API_KEY: 'x', GROQ_API_KEY: 'g', CEREBRAS_API_KEY: 'c', DEEPSEEK_API_KEY: 'd' });
-stub({ 'api.x.ai': [() => err(500)], 'api.groq.com': [() => err(503)], 'api.cerebras.ai': [() => ok('cerebras')] });
+console.log = realLog; realLog('— missing key skip + 404 quarantine —'); console.log = (...a) => logs.push(a.join(' '));
+reset({ GROQ_API_KEY: 'g' });
+stub({ 'api.groq.com': [() => ok('groq only')] });
 out = await ai.callAiProvider(ai.resolveProvider(), 'p', 's');
-t('walks the whole chain (grok → groq → cerebras), not just one hop', out === 'cerebras');
+t('missing XAI/OpenRouter/Gemini keys are skipped, Groq serves', out === 'groq only' && calls.every(c => c.host === 'api.groq.com'));
+reset({ XAI_API_KEY: 'xk', OPENROUTER_API_KEY: 'or' });
+stub({
+  'api.x.ai': [() => err(404, {}, '{"error":"model_not_found"}')],
+  'openrouter.ai': [() => ok('or ok')],
+});
+out = await ai.callAiProvider(ai.resolveProvider(), 'p', 's');
+t('404 model_not_found quarantines the model and failovers', out === 'or ok' && ai.getRetiredModels().some(r => r.name === 'grok'));
+
+console.log = realLog; realLog('— chain —'); console.log = (...a) => logs.push(a.join(' '));
+reset({ XAI_API_KEY: 'x', OPENROUTER_API_KEY: 'or', GROQ_API_KEY: 'g' });
+stub({ 'api.x.ai': [() => err(500)], 'openrouter.ai': [() => err(503)], 'api.groq.com': [() => ok('groq')] });
+out = await ai.callAiProvider(ai.resolveProvider(), 'p', 's');
+t('walks the free chain (grok → openrouter → groq), not just one hop', out === 'groq');
 reset({ XAI_API_KEY: 'x' });
 stub({ 'api.x.ai': [() => err(500)] });
 let threw = null;
@@ -128,6 +158,13 @@ stub({ 'api.x.ai': [() => err(500)] });
 threw = null;
 try { await ai.callAiProvider(ai.resolveProvider(), 'p', 's', { fallback: false }); } catch (e) { threw = e; }
 t('fallback:false does not walk the chain', threw && calls.length === 1);
+
+console.log = realLog; realLog('— router health snapshot —'); console.log = (...a) => logs.push(a.join(' '));
+reset({ XAI_API_KEY: 'x', GROQ_API_KEY: 'g' });
+const health = await ai.getRouterHealth();
+t('health lists configured chain without live calls', health.ok && health.chain.includes('grok') && health.spend_cap_mills === 0);
+t('missing-key providers are not in the active chain', !health.chain.includes('openrouter'));
+t('quota store degrades to memory without 0054', health.store === 'memory' || health.store === 'supabase');
 
 console.log = realLog; console.warn = realWarn;
 globalThis.fetch = realFetch;

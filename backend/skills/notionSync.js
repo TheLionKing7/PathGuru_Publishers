@@ -306,6 +306,76 @@ const LOADERS = {
 /** Which databases the mirror fills (briefings and the task log are written directly). */
 export const MIRRORED = Object.freeze(['leads', 'clients', 'evaluations', 'prospects', 'approvals', 'content', 'agents']);
 
+export function mapCommandOverview(row = {}, extras = {}) {
+  const key = 'cc:overview';
+  return {
+    key,
+    properties: {
+      'Name':          P.title('Command Center Status'),
+      'Health':        sel((row.jobs_dead_letter || 0) > 0 || (row.workers_online || 0) === 0 ? 'degraded' : 'healthy'),
+      'Role':          txt(`workers_online=${row.workers_online ?? 0}; pending=${row.jobs_pending ?? 0}; dead_letter=${row.jobs_dead_letter ?? 0}; runs_24h_ok=${row.runs_24h_ok ?? 0}; runs_24h_err=${row.runs_24h_err ?? 0}${extras.quota ? `; quota=${extras.quota}` : ''}`),
+      'Agent Status':  txt((row.workers_online || 0) > 0 ? 'online' : 'idle'),
+      'Last Active':   day(new Date().toISOString()),
+      'Done 24h':      num(row.runs_24h_ok ?? 0),
+      'Failed 24h':    num(row.runs_24h_err ?? 0),
+      'Pending':       num(row.jobs_pending ?? 0),
+      'Dead Letters':  num(row.jobs_dead_letter ?? 0),
+      'Supabase ID':   txt(key),
+    },
+  };
+}
+
+async function mirrorCommandOverview({ db, client, env, now, gapMs, totals }) {
+  const databaseId = env.NOTION_COMMAND_DB_ID || env.NOTION_AGENT_HEALTH_DB_ID;
+  if (!databaseId) return { skipped: 'NOTION_AGENT_HEALTH_DB_ID not set' };
+  let overview;
+  try {
+    const { data, error } = await db.from('cc_command_overview').select('*').maybeSingle();
+    if (error) {
+      if (/does not exist|schema cache|Could not find/i.test(error.message || '')) return { skipped: 'migration 0054 not applied' };
+      throw new Error(error.message);
+    }
+    overview = data;
+  } catch (e) {
+    if (/does not exist|schema cache|Could not find/i.test(e.message || '')) return { skipped: 'migration 0054 not applied' };
+    throw e;
+  }
+  if (!overview) return { skipped: 'cc_command_overview empty' };
+
+  let quota = '';
+  try {
+    const { data: qrows } = await db.from('cc_llm_quota_state').select('provider, rpd_used, rpd_limit');
+    quota = (qrows || []).map((q) => `${q.provider}:${q.rpd_used}/${q.rpd_limit}`).join(',');
+  } catch { /* quota table optional */ }
+
+  const rec = mapCommandOverview(overview, { quota });
+  const state = await loadState(db, 'agents').catch(() => ({}));
+  const hash = hashProperties({ p: rec.properties, c: rec.createOnly || {} });
+  const st = state[rec.key];
+  const d = { created: 0, updated: 0, unchanged: 0, failed: 0 };
+  if (st && st.notion_page_id && st.content_hash === hash) { d.unchanged++; totals.unchanged++; return d; }
+  try {
+    const pageId = await client.upsertPage({
+      databaseId,
+      supabaseId: rec.key,
+      pageId: st?.notion_page_id || null,
+      properties: { ...rec.properties, 'Synced At': P.dateTime(new Date(now())) },
+      createOnly: rec.createOnly || {},
+    });
+    if (st?.notion_page_id && st.notion_page_id === pageId) { d.updated++; totals.updated++; }
+    else { d.created++; totals.created++; }
+    await saveState(db, 'agents', rec.key, st, {
+      notion_page_id: pageId, content_hash: hash, synced_at: new Date(now()).toISOString(),
+      last_error: null, error_count: 0,
+    });
+  } catch (e) {
+    d.failed++; totals.failed++;
+    console.error(`[NotionSync] command overview failed: ${e.message}`);
+  }
+  if (gapMs) await sleep(gapMs);
+  return d;
+}
+
 export function hashProperties(properties) {
   return crypto.createHash('sha1').update(JSON.stringify(properties)).digest('hex');
 }
@@ -390,6 +460,15 @@ export async function runNotionSync({
       if (gapMs) await sleep(gapMs);
     }
     for (const k of Object.keys(totals)) totals[k] += d[k];
+  }
+
+  /* Command Center overview — no-op until 0054 is applied. Zero extra LLM calls. */
+  try {
+    const cc = await mirrorCommandOverview({ db, client, env, now, gapMs, totals });
+    if (cc) detail.command = cc;
+  } catch (e) {
+    detail.command = { skipped: e.message };
+    console.warn('[NotionSync] command overview skipped:', e.message);
   }
 
   const anyLoadError = Object.values(detail).some((x) => x.error);

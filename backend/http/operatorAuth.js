@@ -257,6 +257,11 @@ const PUBLIC_EXACT = new Set([
   // Calendly-Webhook-Signature (CALENDLY_WEBHOOK_SIGNING_KEY) OR an operator;
   // fails closed when the key is unset. It used to accept anything.
   '/api/bookings/calendly-webhook',
+  // InstaBox / local workers authenticate with per-worker HMAC, not a cookie.
+  '/api/workers/claim',
+  '/api/workers/heartbeat',
+  '/api/workers/complete',
+  '/api/workers/fail',
 ]);
 
 const PUBLIC_PREFIXES = [

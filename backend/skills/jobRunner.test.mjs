@@ -112,6 +112,27 @@ console.log('— parent completion —');
   t('parent completes when all children terminal', (await maybeCompleteParent('P', { db })) === true && parent.status === 'completed');
 }
 
+console.log('— runtime isolation —');
+{
+  const renderJob = job({ id: 'render-1', target_runtime: 'render' });
+  const boxJob = job({ id: 'box-1', target_runtime: 'instabox', agent_id: 'nexus' });
+  const mixedRpc = {
+    ...rpc,
+    claim_agent_jobs: ({ p_worker, p_limit }, db) => {
+      const now = new Date().toISOString();
+      const rows = db.tables.tasks.filter((r) => r.runnable && r.status === 'pending').slice(0, p_limit);
+      rows.forEach((r) => Object.assign(r, { status: 'in_progress', attempts: (r.attempts || 0) + 1, claimed_by: p_worker, claimed_at: now, heartbeat_at: now }));
+      return rows.map((r) => ({ ...r }));
+    },
+  };
+  const db = makeFakeDb({ tasks: [boxJob, renderJob], agents: [{ id: 'atlas' }, { id: 'nexus' }] }, mixedRpc);
+  let ran = [];
+  const resolveAgent = async (id) => ({ execute: async () => { ran.push(id); return { ok: 1 }; } });
+  const s = await runJobTick({ db, resolveAgent, worker: WORKER, alert: noAlert, checkPaused: false, opts: { batch: 2 } });
+  t('Render runner does not execute instabox jobs', !ran.includes('nexus') && boxJob.status === 'pending');
+  t('Render runner still executes render jobs', s.completed === 1 && renderJob.status === 'completed');
+}
+
 console.log('— enqueue —');
 {
   const db = makeFakeDb({ tasks: [] }, rpc);

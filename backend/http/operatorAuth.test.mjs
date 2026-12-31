@@ -54,13 +54,15 @@ console.log('— the allowlist —');
 const mustBePublic = ['/ping','/health','/api/cron/ping','/api/platform/config','/api/auth/login',
   '/api/auth/status','/api/agents/status','/api/webhooks/whatsapp','/api/bookings/calendly-webhook',
   '/api/newsletter/unsubscribe','/api/cron/nurture','/index.html','/js/core/shell.js','/css/style.css','/',
-  '/api/webhooks/slack','/api/queue/drain','/api/outbound/approved','/api/outbound/abc-123/sent'];
+  '/api/webhooks/slack','/api/queue/drain','/api/outbound/approved','/api/outbound/abc-123/sent',
+  '/api/workers/claim','/api/workers/heartbeat','/api/workers/complete','/api/workers/fail'];
 for (const p of mustBePublic) t(`public: ${p}`, A.isPublicPath(p));
 
 const mustBeGated = ['/api/frictioniq/sessions','/api/frictioniq/session','/api/clients','/api/invoices',
   '/api/purchases','/api/agents/leads','/api/shop/orders','/api/blog','/api/posts','/api/engagements',
   '/api/funnel/capture','/api/media/upload','/api/agents/nexus/orchestrate','/api/webhooks/slack/extra',
-  '/api/ops/status','/api/ops/briefs','/api/ops/briefs/00000000-0000-4000-8000-000000000000','/api/ops/briefs/00000000-0000-4000-8000-000000000000/cancel'];
+  '/api/ops/status','/api/ops/briefs','/api/ops/briefs/00000000-0000-4000-8000-000000000000','/api/ops/briefs/00000000-0000-4000-8000-000000000000/cancel',
+  '/api/router/health'];
 for (const p of mustBeGated) t(`gated: ${p}`, !A.isPublicPath(p));
 
 console.log('— refusal context —');

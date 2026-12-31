@@ -33,6 +33,7 @@ const PUBLIC = new Set([
   '/api/webhooks/whatsapp', '/api/webhooks/whatsapp/', '/api/webhooks/inbound-email', '/api/webhooks/slack',
   '/api/bookings/calendly-webhook', '/api/queue/drain',
   '/api/outbound/approved', '/api/outbound/x/sent',              // Make credential OR operator
+  '/api/workers/claim', '/api/workers/heartbeat', '/api/workers/complete', '/api/workers/fail',
 ]);
 const isCron = (p) => p.startsWith('/api/cron/');
 

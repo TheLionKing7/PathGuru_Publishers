@@ -155,6 +155,13 @@ export class Pulse extends AgentBase {
       this._markAlerted('stuckCritical');
     }
 
+    // ── Command Center: worker fleet, dead letters, router exhaustion ──
+    try {
+      const { sweepCommandCenter } = await import('../skills/commandCenterAlerts.js');
+      const cc = await sweepCommandCenter({ db, shouldAlert: (k) => this._shouldAlert(k), markAlerted: (k) => this._markAlerted(k) });
+      for (const alert of cc.alerts || []) alerts.push(alert);
+    } catch (e) { console.warn('[Pulse] command center sweep skipped:', e.message); }
+
     // ── Notion oversight mirror (Nexus syncs, Pulse watches) ──
     if (process.env.NOTION_API_KEY && this._shouldAlert('notionSync')) {
       try {

@@ -1,0 +1,21 @@
+[Unit]
+Description=GuruCMS Command Center worker (cc-worker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/gurucms
+EnvironmentFile=-/opt/gurucms/cc-worker.env
+Environment=CC_MAX_CONCURRENCY=2
+Environment=MAX_CONCURRENCY=2
+ExecStart=/usr/bin/node /opt/gurucms/worker/cc-worker.mjs
+Restart=always
+RestartSec=5
+# Stay a polite neighbour of musegraph-media-worker on the same 4 vCPU / 8 GiB VM.
+CPUQuota=150%
+MemoryMax=1G
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

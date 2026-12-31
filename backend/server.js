@@ -308,6 +308,25 @@ const server = createServer(async (req, res) => {
    */
   if (!operatorGate(req, res, path, err)) return;
 
+  /* Worker bridge — HMAC-authenticated, public to the operator gate. */
+  if (path === '/api/workers/claim' || path === '/api/workers/heartbeat'
+      || path === '/api/workers/complete' || path === '/api/workers/fail') {
+    const { handleWorkerHttp } = await import('./routes/workers.js');
+    await handleWorkerHttp(req, res, path);
+    return;
+  }
+
+  /* Free LLM router snapshot — operator session required. No live model calls. */
+  if (req.method === 'GET' && path === '/api/router/health') {
+    try {
+      const { getRouterHealth } = await import('./aiProviders.js');
+      json(res, await getRouterHealth({ taskClass: url.searchParams.get('taskClass') || 'reasoning' }));
+    } catch (e) {
+      json(res, { ok: false, error: e.message, store: 'memory' }, 200);
+    }
+    return;
+  }
+
   /* ── Auth routes ─────────────────────────────────────────────────────── */
 
   if (path === '/api/auth/status') {

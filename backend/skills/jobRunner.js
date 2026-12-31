@@ -91,6 +91,7 @@ export async function enqueueAgentJob({
   agentId, title, description = null, type = 'general', priority = 3, input = {},
   parentTaskId = null, createdBy = 'nexus', maxAttempts = JOB_DEFAULTS.maxAttempts,
   dueAt = null, db = getSupabase(), kick = true,
+  targetRuntime = 'render', requiredCapabilities = [],
 }) {
   if (!db) return null;
   const id = normaliseAgentId(agentId);
@@ -98,7 +99,7 @@ export async function enqueueAgentJob({
     console.warn(`[JobRunner] refusing to enqueue for unknown agent "${agentId}"`);
     return null;
   }
-  const { data, error } = await db.from('tasks').insert({
+  const row = {
     title:          String(title || 'Agent job').slice(0, 300),
     description,
     agent_id:       id,
@@ -111,10 +112,32 @@ export async function enqueueAgentJob({
     due_at:         dueAt,
     runnable:       true,
     max_attempts:   maxAttempts,
-  }).select('id').single();
+  };
+  /* Columns exist only after 0054. Insert without them first if the live
+     schema has not been migrated yet, so Render keeps enqueueing. */
+  const withRuntime = {
+    ...row,
+    target_runtime: targetRuntime || 'render',
+    required_capabilities: Array.isArray(requiredCapabilities) ? requiredCapabilities : [],
+  };
+  let { data, error } = await db.from('tasks').insert(withRuntime).select('id').single();
+  if (error && /target_runtime|required_capabilities/i.test(error.message || '')) {
+    ({ data, error } = await db.from('tasks').insert(row).select('id').single());
+  }
   if (error) { console.error('[JobRunner] enqueue error:', error.message); return null; }
-  if (kick) kickJobRunner();
+  if (kick && (targetRuntime || 'render') === 'render') kickJobRunner();
   return data?.id || null;
+}
+
+function isRenderRuntime(row) {
+  const runtime = row?.target_runtime;
+  return runtime == null || runtime === '' || runtime === 'render';
+}
+
+async function releaseForeignClaim(db, row, worker) {
+  await db.from('tasks').update({
+    status: 'pending', claimed_at: null, claimed_by: null, updated_at: new Date().toISOString(),
+  }).eq('id', row.id).eq('claimed_by', worker);
 }
 
 async function alertDeadLetter(row, reason, db) {
@@ -272,6 +295,11 @@ export async function runJobTick({
   if (error) { console.warn('[JobRunner] claim error:', error.message); return { ...summary, error: error.message }; }
 
   for (const row of claimed || []) {
+    if (!isRenderRuntime(row)) {
+      console.warn(`[JobRunner] refusing ${row.target_runtime} job ${row.id} — Render only claims target_runtime=render`);
+      await releaseForeignClaim(db, row, worker);
+      continue;
+    }
     summary.claimed++;
     const r = await runClaimedJob(row, { db, resolveAgent, worker, opts: o, alert });
     summary.results.push(r);
